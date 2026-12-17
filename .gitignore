@@ -1,0 +1,30 @@
+# Артефакты сборки Rust
+/target/
+**/*.rs.bk
+*.pdb
+*.rlib
+build/
+
+# Тяжёлые веса моделей и бинарники движка
+models/
+*.gguf
+*.bin
+*.safetensors
+llama/*.exe
+llama/*.dll
+llama/*.so
+llama/*.dylib
+llama/llama-server
+llama/*.log
+
+# Пользовательские данные, кэш и логи
+data/
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Прочее
+*.tmp
+*.bak

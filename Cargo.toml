@@ -1,0 +1,38 @@
+[package]
+name = "solo"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.81"
+description = "Solo — карманный локальный ИИ-движок, CLI-агент и автономный планировщик задач"
+license = "MIT"
+authors = ["Роман Агафонов"]
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+egui = "0.31"
+egui_commonmark = { version = "0.20", default-features = false, features = ["pulldown_cmark"] }
+egui_extras = "0.31"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sync", "time", "io-util", "signal"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "charset"] }
+clap = { version = "4", features = ["derive", "env"] }
+cron = "0.12"
+chrono = { version = "0.4", features = ["clock", "serde", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+anyhow = "1"
+async-trait = "0.1"
+futures-util = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

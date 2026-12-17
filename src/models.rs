@@ -1,0 +1,215 @@
+//! Сканирование папки `./models/` и поддержка многофайловых GGUF (шардов).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Один файл шарда: (индекс, путь, размер).
+type ShardPart = (u32, PathBuf, u64);
+
+/// Одна модель: один `.gguf` или полный набор шардов.
+#[derive(Debug, Clone)]
+pub struct ModelEntry {
+    /// Имя первого файла — используется как идентификатор модели в конфиге.
+    pub name: String,
+    /// Все файлы модели по порядку (первый передаётся в `-m`, остальные в `--shard`).
+    pub shards: Vec<PathBuf>,
+    /// Суммарный размер всех шардов.
+    pub size: u64,
+    /// Заявленное число шардов (1 для обычного файла).
+    pub total: usize,
+    /// Все шарды на месте.
+    pub complete: bool,
+}
+
+impl ModelEntry {
+    pub fn is_multi(&self) -> bool {
+        self.total > 1
+    }
+
+    /// Отображаемое имя: для шардов — базовое имя без служебного суффикса.
+    pub fn label(&self) -> String {
+        match split_shard(&self.name) {
+            Some((base, _, total)) => format!(
+                "{base} [{}/{}]",
+                (self.shards.len() as u32).min(total),
+                total
+            ),
+            None => self.name.clone(),
+        }
+    }
+
+}
+
+/// Разбирает имя файла вида `Base-00001-of-00002.gguf`.
+fn split_shard(file_name: &str) -> Option<(String, u32, u32)> {
+    let stem = file_name
+        .strip_suffix(".gguf")
+        .or_else(|| file_name.strip_suffix(".GGUF"))?;
+    let mut parts = stem.rsplitn(4, '-');
+    let total = parts.next()?.parse::<u32>().ok()?;
+    if parts.next()? != "of" {
+        return None;
+    }
+    let index = parts.next()?.parse::<u32>().ok()?;
+    let base = parts.next()?.to_string();
+    if base.is_empty() || total == 0 || index == 0 || index > total {
+        return None;
+    }
+    Some((base, index, total))
+}
+
+fn is_gguf(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("gguf"))
+        .unwrap_or(false)
+}
+
+/// Сканирует `./models/`: обычные `.gguf` и группы шардов собираются в одну модель.
+pub fn scan(models_dir: &Path) -> Vec<ModelEntry> {
+    // (базовое имя, всего шардов) -> список (индекс, путь, размер)
+    let mut groups: BTreeMap<(String, u32), Vec<ShardPart>> = BTreeMap::new();
+    let mut singles: Vec<ModelEntry> = Vec::new();
+
+    let entries = match std::fs::read_dir(models_dir) {
+        Ok(e) => e,
+        Err(_) => return Vec::new(),
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || !is_gguf(&path) {
+            continue;
+        }
+        let file_name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(n) => n.to_string(),
+            None => continue,
+        };
+        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        match split_shard(&file_name) {
+            Some((base, index, total)) => {
+                groups
+                    .entry((base, total))
+                    .or_default()
+                    .push((index, path, size));
+            }
+            None => singles.push(ModelEntry {
+                name: file_name,
+                shards: vec![path],
+                size,
+                total: 1,
+                complete: true,
+            }),
+        }
+    }
+
+    let mut models = singles;
+    for ((base, total), mut shards) in groups {
+        shards.sort_by_key(|(index, _, _)| *index);
+        let size = shards.iter().map(|(_, _, size)| *size).sum();
+        let count = shards.len() as u32;
+        let complete = count == total && shards.first().map(|(i, _, _)| *i == 1).unwrap_or(false);
+        let first_name = shards
+            .first()
+            .and_then(|(_, p, _)| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| format!("{base}-00001-of-{total:05}.gguf"));
+        models.push(ModelEntry {
+            name: first_name,
+            shards: shards.into_iter().map(|(_, p, _)| p).collect(),
+            size,
+            total: total as usize,
+            complete,
+        });
+    }
+
+    models.sort_by_key(|m| m.name.to_lowercase());
+    models
+}
+
+/// Ищет модель по имени файла (строго), базовому имени шардов или подстроке.
+pub fn find<'a>(models: &'a [ModelEntry], wanted: &str) -> Option<&'a ModelEntry> {
+    let wanted = wanted.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    if let Some(m) = models.iter().find(|m| m.name == wanted) {
+        return Some(m);
+    }
+    if let Some(m) = models
+        .iter()
+        .find(|m| m.name.eq_ignore_ascii_case(wanted))
+    {
+        return Some(m);
+    }
+    // По базовому имени многофайловой модели.
+    if let Some(m) = models.iter().find(|m| {
+        split_shard(&m.name)
+            .map(|(base, _, _)| base == wanted)
+            .unwrap_or(false)
+    }) {
+        return Some(m);
+    }
+    // По подстроке — удобно в CLI.
+    let lower = wanted.to_lowercase();
+    let mut matches = models
+        .iter()
+        .filter(|m| m.name.to_lowercase().contains(&lower));
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(first)
+}
+
+/// Базовое имя многофайловой модели без суффикса шарда.
+pub fn shard_base(stem: &str) -> Option<String> {
+    let lower = stem.to_ascii_lowercase();
+    let pos = lower.rfind("-of-")?;
+    let before = &stem[..pos];
+    let dash = before.rfind('-')?;
+    let index_part = &before[dash + 1..];
+    if index_part.chars().all(|c| c.is_ascii_digit()) && !index_part.is_empty() {
+        let base = &before[..dash];
+        if base.is_empty() {
+            None
+        } else {
+            Some(base.to_string())
+        }
+    } else {
+        None
+    }
+}
+
+/// Человекочитаемый размер.
+pub fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["Б", "КБ", "МБ", "ГБ", "ТБ"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} Б")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_shard_names() {
+        let (base, index, total) =
+            split_shard("Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf").unwrap();
+        assert_eq!(base, "Qwen4-35B-A3B-UD-IQ3_XXS");
+        assert_eq!(index, 1);
+        assert_eq!(total, 2);
+        assert!(split_shard("qwen3.5-4b-sompoa-heresy-v2-mtp-q4_k_m.gguf").is_none());
+        assert!(split_shard("model-00002-of-00002.gguf").is_some());
+    }
+}
