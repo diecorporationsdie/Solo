@@ -219,7 +219,14 @@ fn model_tab(app: &mut SoloApp, ui: &mut egui::Ui) {
                 app.config.threads = threads.max(0) as u32;
                 dirty = true;
             }
-            ui.label(RichText::new("0 — авто").size(10.0).color(MUTED));
+            ui.label(
+                RichText::new(format!(
+                    "0 — авто · ядер: {}",
+                    crate::config::cpu_threads_max()
+                ))
+                .size(10.0)
+                .color(MUTED),
+            );
             ui.end_row();
 
             ui.label(RichText::new("Слои GPU (-ngl)").size(12.0));
@@ -948,9 +955,9 @@ fn backend_section(app: &mut SoloApp, ui: &mut egui::Ui) {
     if ui
         .checkbox(
             &mut app.config.use_mlock,
-            RichText::new("Держать модель в RAM без свопа (--mlock)").size(11.5),
+            RichText::new("Держать модель в RAM без свопа (--mlock) — экспериментально").size(11.5),
         )
-        .on_hover_text("Ускоряет работу, но требует достаточно свободной RAM")
+        .on_hover_text("Внимание: на Windows llama.cpp часто не может залочить память и падает при загрузке модели. Включайте только если уверены.")
         .changed()
     {
         dirty = true;

@@ -272,7 +272,10 @@ impl SoloApp {
         }
         self.config.model = name.to_string();
         self.save_config_now();
-        self.request_restart();
+        // Перезапускаем сразу, а не через флаг в начале кадра: вызов идёт из
+        // отрисовки топбара, и отложенный флаг мог не сработать без перерисовки.
+        // core.restart лишь шлёт команду в канал, так что это безопасно.
+        self.restart_server();
         self.set_toast(format!("Модель: {}", pretty_model(name)));
     }
 
@@ -675,12 +678,13 @@ impl SoloApp {
 
         let stream_chat_id = stream.chat_id.clone();
         let assistant_idx = stream.assistant_idx;
+        // Дописываем только новый фрагмент: копирование всего накопленного текста
+        // каждый кадр давало квадратичную сложность на длинных ответах.
         if !new_text.is_empty() {
             if let Some(chat) = self.chat.as_mut() {
-                // Пишем строго в тот чат и то сообщение, для которых запущен стрим.
                 if chat.id == stream_chat_id {
                     if let Some(msg) = chat.messages.get_mut(assistant_idx) {
-                        msg.content = stream.partial.clone();
+                        msg.content.push_str(&new_text);
                     }
                 }
             }
@@ -734,6 +738,10 @@ impl SoloApp {
                 if let Some(msg) = chat.messages.get_mut(assistant_idx) {
                     msg.content = partial.clone();
                     msg.tok_per_sec = done.as_ref().map(|d| d.tok_per_sec);
+                    if let Some(outcome) = &done {
+                        msg.think_secs = outcome.think_secs();
+                        msg.answer_secs = Some(outcome.answer_secs());
+                    }
                 }
                 // Если модель вернула пустой ответ — убираем плейсхолдер.
                 if chat
@@ -753,6 +761,8 @@ impl SoloApp {
                             agent: Some(agent.clone()),
                             model: Some(model.clone()),
                             tok_per_sec: Some(outcome.tok_per_sec),
+                            think_secs: outcome.think_secs(),
+                            answer_secs: Some(outcome.answer_secs()),
                         });
                     }
                 }
@@ -871,6 +881,8 @@ impl SoloApp {
                 agent: None,
                 model: None,
                 tok_per_sec: None,
+                think_secs: None,
+                answer_secs: None,
             });
             chat.touch();
         }
@@ -2050,6 +2062,31 @@ fn message_card(
                         );
                     }
                 }
+                // Два маленьких таймера: «думала» и «писала».
+                // Два маленьких таймера: «думала» и «писала». Иконки векторные —
+                // символы вроде ⏳/▶ в шрифтах egui отсутствуют и превращаются в квадратики.
+                if let Some(think) = message.think_secs {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
+                    icons::draw(ui.painter(), Icon::Clock, r, MUTED, 1.2);
+                    ui.label(
+                        RichText::new(format_secs(think))
+                            .size(9.5)
+                            .monospace()
+                            .color(MUTED),
+                    )
+                    .on_hover_text("Сколько модель думала до первого токена");
+                }
+                if let Some(answer) = message.answer_secs {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
+                    icons::draw(ui.painter(), Icon::Play, r, MUTED, 1.2);
+                    ui.label(
+                        RichText::new(format_secs(answer))
+                            .size(9.5)
+                            .monospace()
+                            .color(MUTED),
+                    )
+                    .on_hover_text("Сколько длилась генерация ответа");
+                }
                 if message.timestamp > 0 {
                     ui.label(
                         RichText::new(storage::time_label(message.timestamp))
@@ -2253,6 +2290,25 @@ pub fn pretty_model(name: &str) -> String {
     match crate::models::shard_base(base) {
         Some(base) => base,
         None => base.to_string(),
+    }
+}
+
+/// Короткий формат секунд для таймеров в шапке сообщения.
+///
+/// До минуты — «12.3с», дальше «1:05».
+fn format_secs(secs: f32) -> String {
+    if !secs.is_finite() || secs < 0.0 {
+        return "—".to_string();
+    }
+    if secs < 60.0 {
+        if secs < 0.15 {
+            "0с".to_string()
+        } else {
+            format!("{secs:.1}с")
+        }
+    } else {
+        let total = secs.round() as u64;
+        format!("{}:{:02}", total / 60, total % 60)
     }
 }
 
@@ -2554,10 +2610,11 @@ fn model_picker_popup(app: &mut SoloApp, ui: &mut egui::Ui) {
                                 for entry in &app.models {
                                     let active = app.config.model == entry.name;
                                     let label = format!(
-                                        "{}  ·  {}{}",
+                                        "{}  ·  {}{}{}",
                                         entry.label(),
                                         models::human_size(entry.size),
-                                        if entry.complete { "" } else { "  (неполная)" }
+                                        if entry.complete { "" } else { "  (неполная)" },
+                                        if entry.has_mmproj() { "  (mmproj)" } else { "" }
                                     );
                                     let text = RichText::new(label)
                                         .size(12.0)

@@ -84,7 +84,9 @@ pub struct ServerParams {
     pub vram_limit_mib: u32,
     /// Лимит RAM в МиБ (0 — авто).
     pub ram_limit_mib: u32,
-    /// Держать модель в RAM (`--mlock`).
+    /// Держать модель в RAM (`--mlock`). Флаг намеренно не передаётся:
+    /// на Windows он стабильно валит загрузку модели.
+    #[allow(dead_code)]
     pub use_mlock: bool,
     pub extra_args: Vec<String>,
 }
@@ -472,6 +474,10 @@ impl Actor {
                 .collect();
             cmd.arg("--shard").arg(rest.join(","));
         }
+        // Мультимодальный проектор: без него модель с картинками не загрузится.
+        if let Some(mmproj) = &entry.mmproj {
+            cmd.arg("--mmproj").arg(mmproj.as_os_str());
+        }
 
         cmd.arg("--host").arg(&params.host);
         cmd.arg("--port").arg(port.to_string());
@@ -493,9 +499,8 @@ impl Actor {
                 cmd.arg("-ngl").arg(layers);
             }
         }
-        if params.use_mlock {
-            cmd.arg("--mlock");
-        }
+        // --mlock намеренно не передаём: на Windows он стабильно валит загрузку
+        // любой модели («failed to mlock»), а выигрыша на практике почти нет.
         // Лимиты памяти: считаем по метаданным GGUF, чтобы не отдавать модели
         // больше, чем помещается. Ошибки чтения не фатальны — работает авто-режим.
         let plan = plan_memory(entry, params);
@@ -857,6 +862,7 @@ mod tests {
             size,
             total: 1,
             complete: true,
+            mmproj: None,
         }
     }
 

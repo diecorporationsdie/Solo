@@ -527,6 +527,8 @@ impl TaskActionHandler for SaveToChatHandler {
             agent: Some(ctx.task.agent.clone()),
             model: Some(ctx.model.to_string()),
             tok_per_sec: None,
+            think_secs: None,
+            answer_secs: None,
         });
         chat.messages.push(ChatMessage {
             role: Role::Assistant,
@@ -535,6 +537,8 @@ impl TaskActionHandler for SaveToChatHandler {
             agent: Some(ctx.task.agent.clone()),
             model: Some(ctx.model.to_string()),
             tok_per_sec: Some(ctx.tokens as f32 / ctx.elapsed.as_secs_f32().max(0.001)),
+            think_secs: None,
+            answer_secs: Some(ctx.elapsed.as_secs_f32()),
         });
         chat.touch();
         if chat.title.trim().is_empty() || chat.title == "Новый чат" {

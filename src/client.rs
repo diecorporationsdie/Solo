@@ -206,6 +206,23 @@ pub struct ChatOutcome {
     pub finish_reason: Option<String>,
     /// Запрошенные моделью вызовы инструментов.
     pub tool_calls: Vec<crate::tools::ToolCall>,
+    /// Секунды от отправки запроса до первого полученного фрагмента.
+    pub first_token_secs: Option<f32>,
+}
+
+impl ChatOutcome {
+    /// Сколько модель «думала» (до первого токена).
+    pub fn think_secs(&self) -> Option<f32> {
+        self.first_token_secs
+    }
+
+    /// Сколько заняла сама генерация (первый токен -> конец).
+    pub fn answer_secs(&self) -> f32 {
+        match self.first_token_secs {
+            Some(first) => (self.elapsed.as_secs_f32() - first).max(0.0),
+            None => self.elapsed.as_secs_f32(),
+        }
+    }
 }
 
 /// События стриминга для UI/CLI.
@@ -313,6 +330,7 @@ impl LlamaClient {
             tok_per_sec,
             elapsed,
             finish_reason: choice.finish_reason,
+            first_token_secs: None,
             tool_calls: parse_completion_calls(&choice.message.tool_calls),
         })
     }
@@ -384,6 +402,7 @@ impl LlamaClient {
                 for choice in parsed.choices {
                     if !started_sent {
                         started_sent = true;
+                        outcome.first_token_secs = Some(started.elapsed().as_secs_f32());
                         if let Some(tx) = &tx {
                             let _ = tx.send(StreamEvent::Started);
                         }

@@ -19,11 +19,18 @@ pub struct ModelEntry {
     pub total: usize,
     /// Все шарды на месте.
     pub complete: bool,
+    /// Проектор для мультимодальных моделей (`mmproj-*.gguf`), если найден рядом.
+    pub mmproj: Option<PathBuf>,
 }
 
 impl ModelEntry {
     pub fn is_multi(&self) -> bool {
         self.total > 1
+    }
+
+    /// Есть ли отдельный mmproj (мультимодальность).
+    pub fn has_mmproj(&self) -> bool {
+        self.mmproj.is_some()
     }
 
     /// Отображаемое имя: для шардов — базовое имя без служебного суффикса.
@@ -38,6 +45,45 @@ impl ModelEntry {
         }
     }
 
+}
+
+/// Похоже ли имя на проектор мультимодальной модели (`mmproj-*.gguf`).
+fn is_mmproj(file_name: &str) -> bool {
+    file_name.to_ascii_lowercase().starts_with("mmproj")
+}
+
+/// Нормализует имя модели для сопоставления с проектором.
+///
+/// `gemma-4-12b-it-qat-q4_0.gguf` и `mmproj-gemma-4-12b-it-qat-q4_0.gguf`
+/// должны сойтись, поэтому убираем префикс `mmproj-`, расширение и регистр.
+fn norm_stem(file_name: &str) -> String {
+    let lower = file_name.to_ascii_lowercase();
+    let no_ext = lower
+        .strip_suffix(".gguf")
+        .or_else(|| lower.strip_suffix(".GGUF"))
+        .unwrap_or(&lower);
+    no_ext
+        .strip_prefix("mmproj-")
+        .or_else(|| no_ext.strip_prefix("mmproj_"))
+        .unwrap_or(no_ext)
+        .to_string()
+}
+
+/// Выбирает проектор для модели: точное совпадение основы, иначе единственный в папке.
+fn pick_mmproj(projections: &[PathBuf], model_name: &str) -> Option<PathBuf> {
+    if projections.is_empty() {
+        return None;
+    }
+    let target = norm_stem(model_name);
+    projections
+        .iter()
+        .find(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| norm_stem(n) == target)
+                .unwrap_or(false)
+        })
+        .cloned()
 }
 
 /// Разбирает имя файла вида `Base-00001-of-00002.gguf`.
@@ -70,6 +116,8 @@ pub fn scan(models_dir: &Path) -> Vec<ModelEntry> {
     // (базовое имя, всего шардов) -> список (индекс, путь, размер)
     let mut groups: BTreeMap<(String, u32), Vec<ShardPart>> = BTreeMap::new();
     let mut singles: Vec<ModelEntry> = Vec::new();
+    // Мультимодальные проекторы: имя файла mmproj-*.gguf
+    let mut projections: Vec<PathBuf> = Vec::new();
 
     let entries = match std::fs::read_dir(models_dir) {
         Ok(e) => e,
@@ -86,6 +134,11 @@ pub fn scan(models_dir: &Path) -> Vec<ModelEntry> {
             None => continue,
         };
         let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        // mmproj — не отдельная модель, а проектор к ней: запоминаем и пропускаем.
+        if is_mmproj(&file_name) {
+            projections.push(path);
+            continue;
+        }
         match split_shard(&file_name) {
             Some((base, index, total)) => {
                 groups
@@ -99,6 +152,7 @@ pub fn scan(models_dir: &Path) -> Vec<ModelEntry> {
                 size,
                 total: 1,
                 complete: true,
+                mmproj: None,
             }),
         }
     }
@@ -121,7 +175,27 @@ pub fn scan(models_dir: &Path) -> Vec<ModelEntry> {
             size,
             total: total as usize,
             complete,
+            mmproj: None,
         });
+    }
+
+    // Привязываем проекторы: только по совпадению имени. Если после этого
+    // остался ровно один неиспользованный проектор и ровно одна модель без
+    // него — отдаём ей (частый случай «одна модель + один mmproj»).
+    for model in &mut models {
+        model.mmproj = pick_mmproj(&projections, &model.name);
+    }
+    if projections.len() == 1 {
+        let used = models.iter().any(|m| m.mmproj.is_some());
+        let without: Vec<usize> = models
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.mmproj.is_none())
+            .map(|(idx, _)| idx)
+            .collect();
+        if !used && without.len() == 1 {
+            models[without[0]].mmproj = Some(projections[0].clone());
+        }
     }
 
     models.sort_by_key(|m| m.name.to_lowercase());
@@ -213,3 +287,42 @@ mod tests {
         assert!(split_shard("model-00002-of-00002.gguf").is_some());
     }
 }
+
+    #[test]
+    fn pairs_mmproj_with_its_model() {
+        let dir = std::env::temp_dir().join("solo_mmproj_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("gemma-4-12b-it-qat-q4_0.gguf"), b"x");
+        let _ = std::fs::write(dir.join("mmproj-gemma-4-12b-it-qat-q4_0.gguf"), b"x");
+        let _ = std::fs::write(dir.join("other.gguf"), b"x");
+
+        let models = scan(&dir);
+        // mmproj не должен появляться как отдельная модель.
+        assert_eq!(models.len(), 2, "ожидались gemma и other");
+        let gemma = models
+            .iter()
+            .find(|m| m.name.starts_with("gemma"))
+            .expect("gemma найдена");
+        assert!(gemma.has_mmproj(), "проектор привязан по имени");
+        let other = models
+            .iter()
+            .find(|m| m.name == "other.gguf")
+            .expect("other найдена");
+        assert!(!other.has_mmproj(), "чужой модели проектор не достаётся");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_mmproj_binds_to_lone_model() {
+        let dir = std::env::temp_dir().join("solo_mmproj_single");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("model.gguf"), b"x");
+        let _ = std::fs::write(dir.join("mmproj-something-else.gguf"), b"x");
+
+        let models = scan(&dir);
+        assert_eq!(models.len(), 1);
+        // Имена не совпали, но проектор один — привязываем к единственной модели.
+        assert!(models[0].has_mmproj());
+        let _ = std::fs::remove_dir_all(&dir);
+    }

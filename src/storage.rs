@@ -47,6 +47,12 @@ pub struct ChatMessage {
     /// Скорость генерации, токенов в секунду.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tok_per_sec: Option<f32>,
+    /// Сколько секунд модель «думала» до первого токена ответа.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub think_secs: Option<f32>,
+    /// Сколько секунд заняла сама генерация ответа.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_secs: Option<f32>,
 }
 
 impl ChatMessage {
@@ -58,6 +64,8 @@ impl ChatMessage {
             agent: None,
             model: None,
             tok_per_sec: None,
+            think_secs: None,
+            answer_secs: None,
         }
     }
 }

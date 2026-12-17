@@ -304,12 +304,10 @@ impl AppConfig {
         self.temperature = self.temperature.clamp(0.0, 2.0);
         self.top_p = self.top_p.clamp(0.0, 1.0);
         self.gpu_layers = self.gpu_layers.clamp(-1, 999);
-        // 0 потоков означало бы «авто», но на слабых машинах это медленнее,
-        // поэтому дефолт всегда конкретный.
-        if self.threads == 0 {
-            self.threads = default_threads();
-        }
-        self.threads = self.threads.min(cpu_threads_max());
+        // 0 — осознанный выбор «авто» (llama.cpp подберёт сам), не перетираем.
+        // Верхнюю границу не зажимаем числом ядер: пользователь вправе выставить
+        // любое значение вручную (например, меньше ядер, чтобы не грузить машину).
+        self.threads = self.threads.min(256);
         if self.max_tokens == 0 {
             self.max_tokens = default_max_tokens();
         }
