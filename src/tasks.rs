@@ -650,14 +650,7 @@ pub fn validate_model(paths: &Paths, model: &str) -> Result<()> {
 
 /// Параметры сервера для запуска задачи.
 fn task_server_params(config: &AppConfig, ctx_size: u32) -> ServerParams {
-    ServerParams {
-        threads: config.threads,
-        gpu_layers: config.gpu_layers,
-        ctx_size,
-        host: config.host.clone(),
-        port: config.port,
-        extra_args: config.extra_args.clone(),
-    }
+    config.server_params(ctx_size)
 }
 
 /// Подготовка модели под задачу: горячее переключение при необходимости.
@@ -746,6 +739,7 @@ pub async fn execute_task(
         stop: profile.stop.clone(),
         output_mode: task.output_mode,
         stream: false,
+        ..Default::default()
     };
     let client = LlamaClient::new(status.base_url(), target_model.clone());
     let outcome = client

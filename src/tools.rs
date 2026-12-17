@@ -118,7 +118,7 @@ pub struct ToolOutput {
 }
 
 /// Реестр инструментов.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ToolRegistry {
     pub specs: Vec<ToolSpec>,
     pub dir: PathBuf,
@@ -197,6 +197,33 @@ impl ToolRegistry {
     /// Есть ли включённые инструменты.
     pub fn is_empty(&self) -> bool {
         self.enabled_specs().is_empty()
+    }
+
+    /// Включает или выключает инструмент и сохраняет это в его `.toml`.
+    ///
+    /// Выключенные инструменты не попадают в запрос к модели, но остаются на диске.
+    pub fn set_enabled(&mut self, name: &str, enabled: bool) -> bool {
+        let Some(spec) = self.specs.iter_mut().find(|spec| spec.name == name) else {
+            return false;
+        };
+        spec.enabled = enabled;
+        let path = self.dir.join(format!("{}.toml", spec.name));
+        match toml::to_string_pretty(&*spec) {
+            Ok(text) => {
+                if let Err(err) = std::fs::write(&path, text) {
+                    eprintln!(
+                        "Solo: не удалось сохранить спецификацию {}: {err}",
+                        path.display()
+                    );
+                    return false;
+                }
+                true
+            }
+            Err(err) => {
+                eprintln!("Solo: не удалось сериализовать спецификацию {name}: {err}");
+                false
+            }
+        }
     }
 
     /// Выполняет инструмент по имени с аргументами.
@@ -1072,6 +1099,14 @@ fn builtin_specs() -> Vec<ToolSpec> {
             params: Vec::new(),
         },
     ]
+}
+
+/// Разворачивает встроенные спецификации в `./tools/` (если их там ещё нет).
+///
+/// Вызывается при старте, чтобы папка с инструментами существовала всегда —
+/// даже если модель ещё ни разу не обращалась к ним.
+pub fn ensure_builtin_specs(dir: &Path) -> std::io::Result<()> {
+    write_builtin_specs(dir)
 }
 
 /// Создаёт встроенные `.toml`-файлы, если папка пуста, и читает спецификации.

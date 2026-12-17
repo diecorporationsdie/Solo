@@ -47,6 +47,10 @@ pub struct ChatRequest {
     pub stop: Vec<String>,
     pub output_mode: OutputMode,
     pub stream: bool,
+    /// OpenAI-совместимые описания инструментов; `None` — не передавать.
+    pub tools: Option<serde_json::Value>,
+    /// Принудительно выбрать инструмент (`auto`, `none` или имя).
+    pub tool_choice: Option<String>,
 }
 
 impl Default for ChatRequest {
@@ -59,6 +63,8 @@ impl Default for ChatRequest {
             stop: Vec::new(),
             output_mode: OutputMode::Text,
             stream: true,
+            tools: None,
+            tool_choice: None,
         }
     }
 }
@@ -77,6 +83,10 @@ struct WireRequest<'a> {
     response_format: Option<ResponseFormat>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<StreamOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -112,6 +122,29 @@ struct Delta {
     content: Option<String>,
     #[serde(default)]
     reasoning_content: Option<String>,
+    /// Фрагменты вызова инструментов (OpenAI-совместимый формат).
+    #[serde(default)]
+    tool_calls: Vec<ToolCallDelta>,
+}
+
+/// Инкрементальный фрагмент tool_call: имя и аргументы приходят по частям.
+#[derive(Deserialize, Debug, Default, Clone)]
+pub struct ToolCallDelta {
+    #[serde(default)]
+    index: u32,
+    #[serde(default)]
+    #[allow(dead_code)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<FunctionDelta>,
+}
+
+#[derive(Deserialize, Debug, Default, Clone)]
+pub struct FunctionDelta {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Default, Clone, Copy)]
@@ -140,6 +173,26 @@ struct CompletionChoice {
 struct CompletionMessage {
     #[serde(default)]
     content: String,
+    #[serde(default)]
+    tool_calls: Vec<CompletionToolCall>,
+}
+
+/// Вызов инструмента в блочном ответе.
+#[derive(Deserialize, Default, Clone)]
+struct CompletionToolCall {
+    #[serde(default)]
+    #[allow(dead_code)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<CompletionFunction>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct CompletionFunction {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    arguments: String,
 }
 
 /// Результат генерации.
@@ -151,6 +204,8 @@ pub struct ChatOutcome {
     pub tok_per_sec: f32,
     pub elapsed: Duration,
     pub finish_reason: Option<String>,
+    /// Запрошенные моделью вызовы инструментов.
+    pub tool_calls: Vec<crate::tools::ToolCall>,
 }
 
 /// События стриминга для UI/CLI.
@@ -168,6 +223,9 @@ pub enum StreamEvent {
     Cancelled,
     /// Ошибка генерации.
     Failed(String),
+    /// Модель запросила вызов инструмента.
+    #[allow(dead_code)]
+    ToolCall(crate::tools::ToolCall),
 }
 
 /// Клиент llama-server.
@@ -222,6 +280,8 @@ impl LlamaClient {
             stop,
             response_format,
             stream_options,
+            tools: req.tools.as_ref(),
+            tool_choice: req.tool_choice.as_deref(),
         }
     }
 
@@ -253,6 +313,7 @@ impl LlamaClient {
             tok_per_sec,
             elapsed,
             finish_reason: choice.finish_reason,
+            tool_calls: parse_completion_calls(&choice.message.tool_calls),
         })
     }
 
@@ -282,6 +343,9 @@ impl LlamaClient {
         let mut outcome = ChatOutcome::default();
         let mut started_sent = false;
         let mut usage_tokens = 0u32;
+        // Накопители аргументов tool_calls: index -> (имя, склеенные аргументы).
+        let mut pending_calls: std::collections::BTreeMap<u32, (String, String)> =
+            std::collections::BTreeMap::new();
 
         while let Some(chunk) = stream.next().await {
             let bytes = match chunk {
@@ -343,10 +407,20 @@ impl LlamaClient {
                     if let Some(reason) = choice.finish_reason {
                         outcome.finish_reason = Some(reason);
                     }
+                    // Аргументы инструмента приходят фрагментами по index.
+                    for call in choice.delta.tool_calls {
+                        accumulate_tool_call(&mut pending_calls, &call);
+                    }
                 }
             }
         }
 
+        outcome.tool_calls = finish_tool_calls(pending_calls);
+        for call in &outcome.tool_calls {
+            if let Some(tx) = &tx {
+                let _ = tx.send(StreamEvent::ToolCall(call.clone()));
+            }
+        }
         outcome.elapsed = started.elapsed();
         outcome.completion_tokens = usage_tokens;
         if outcome.completion_tokens == 0 {
@@ -359,6 +433,66 @@ impl LlamaClient {
         Ok(outcome)
     }
 
+}
+
+/// Складывает инкрементальный фрагмент tool_call в накопитель.
+fn accumulate_tool_call(
+    pending: &mut std::collections::BTreeMap<u32, (String, String)>,
+    call: &ToolCallDelta,
+) {
+    let entry = pending.entry(call.index).or_default();
+    if let Some(function) = &call.function {
+        if let Some(name) = &function.name {
+            if !name.is_empty() {
+                entry.0 = name.clone();
+            }
+        }
+        if let Some(args) = &function.arguments {
+            entry.1.push_str(args);
+        }
+    }
+}
+
+/// Превращает накопители в готовые вызовы, разбирая JSON-аргументы.
+fn finish_tool_calls(
+    pending: std::collections::BTreeMap<u32, (String, String)>,
+) -> Vec<crate::tools::ToolCall> {
+    pending
+        .into_values()
+        .filter(|(name, _)| !name.is_empty())
+        .map(|(name, args)| {
+            let arguments = if args.trim().is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::from_str::<serde_json::Value>(&args)
+                    .unwrap_or_else(|_| serde_json::json!({}))
+            };
+            crate::tools::ToolCall { name, arguments }
+        })
+        .collect()
+}
+
+/// Разбирает tool_calls из блочного ответа.
+fn parse_completion_calls(calls: &[CompletionToolCall]) -> Vec<crate::tools::ToolCall> {
+    calls
+        .iter()
+        .filter_map(|call| {
+            let function = call.function.as_ref()?;
+            if function.name.is_empty() {
+                return None;
+            }
+            let arguments = if function.arguments.trim().is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::from_str::<serde_json::Value>(&function.arguments)
+                    .unwrap_or_else(|_| serde_json::json!({}))
+            };
+            Some(crate::tools::ToolCall {
+                name: function.name.clone(),
+                arguments,
+            })
+        })
+        .collect()
 }
 
 fn rate(tokens: u32, elapsed: Duration) -> f32 {

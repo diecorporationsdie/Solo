@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.81"
 description = "Solo — карманный локальный ИИ-движок, CLI-агент и автономный планировщик задач"
-license = "MIT"
+license = "AGPL-3.0-or-later OR GPL-3.0-or-later"
 authors = ["Роман Агафонов"]
 
 [dependencies]

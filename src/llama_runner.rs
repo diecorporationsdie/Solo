@@ -73,22 +73,34 @@ impl ServerStatus {
 /// Параметры запуска сервера (из конфига или CLI-флагов).
 #[derive(Debug, Clone)]
 pub struct ServerParams {
+    /// Какой бэкенд запускать: `./llama/cpu` или `./llama/gpu`.
+    pub backend: crate::config::Backend,
     pub threads: u32,
     pub gpu_layers: i32,
     pub ctx_size: u32,
     pub host: String,
     pub port: u16,
+    /// Лимит VRAM в МиБ (0 — авто).
+    pub vram_limit_mib: u32,
+    /// Лимит RAM в МиБ (0 — авто).
+    pub ram_limit_mib: u32,
+    /// Держать модель в RAM (`--mlock`).
+    pub use_mlock: bool,
     pub extra_args: Vec<String>,
 }
 
 impl Default for ServerParams {
     fn default() -> Self {
         Self {
-            threads: 0,
-            gpu_layers: 0,
+            backend: crate::config::Backend::Cpu,
+            threads: 4,
+            gpu_layers: -1,
             ctx_size: 4096,
             host: "127.0.0.1".to_string(),
             port: 0,
+            vram_limit_mib: 0,
+            ram_limit_mib: 0,
+            use_mlock: false,
             extra_args: Vec::new(),
         }
     }
@@ -391,10 +403,18 @@ impl Actor {
     }
 
     async fn start(&mut self, model_name: &str, params: &ServerParams) -> Result<()> {
-        let exe = self.paths.llama_server().ok_or_else(|| {
+        let exe = self.paths.llama_server_for(params.backend).ok_or_else(|| {
+            let dir = self.paths.llama_dir_resolved(params.backend);
+            let other = match params.backend {
+                crate::config::Backend::Cpu => "gpu",
+                crate::config::Backend::Gpu => "cpu",
+            };
             anyhow!(
-                "Не найден llama-server в {}. Положите бинарник llama.cpp в папку ./llama/",
-                self.paths.llama_dir().display()
+                "Не найден llama-server для режима {} в {}.\n\
+                 Положите бинарники llama.cpp в ./llama/{}/ (и ./llama/{other}/ для другого режима).",
+                params.backend.label(),
+                dir.display(),
+                params.backend.folder()
             )
         })?;
 
@@ -433,7 +453,11 @@ impl Actor {
         };
 
         let mut cmd = Command::new(&exe);
-        cmd.current_dir(self.paths.llama_dir());
+        cmd.current_dir(
+            exe.parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| self.paths.llama_root_dir()),
+        );
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -455,8 +479,31 @@ impl Actor {
         if params.threads > 0 {
             cmd.arg("-t").arg(params.threads.to_string());
         }
-        if params.gpu_layers >= 0 {
-            cmd.arg("-ngl").arg(params.gpu_layers.to_string());
+        // -ngl: 0 для CPU, -1 (auto) или точное число для GPU.
+        match params.backend {
+            crate::config::Backend::Cpu => {
+                cmd.arg("-ngl").arg("0");
+            }
+            crate::config::Backend::Gpu => {
+                let layers = if params.gpu_layers < 0 {
+                    "auto".to_string()
+                } else {
+                    params.gpu_layers.to_string()
+                };
+                cmd.arg("-ngl").arg(layers);
+            }
+        }
+        if params.use_mlock {
+            cmd.arg("--mlock");
+        }
+        // Лимиты памяти: считаем по метаданным GGUF, чтобы не отдавать модели
+        // больше, чем помещается. Ошибки чтения не фатальны — работает авто-режим.
+        let plan = plan_memory(entry, params);
+        for arg in &plan.args {
+            cmd.arg(arg);
+        }
+        if let Some(note) = &plan.note {
+            storage::append_log(&self.paths.server_log(), &format!("Память: {note}"));
         }
         cmd.arg("--parallel").arg("1");
         cmd.arg("--no-webui");
@@ -467,7 +514,11 @@ impl Actor {
 
         #[cfg(unix)]
         {
-            let lib_dir = self.paths.llama_dir();
+            // Исполняемый файл может лежать в подпапке cpu/ или gpu/ — берём её.
+            let lib_dir = exe
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| self.paths.llama_root_dir());
             let mut libs = lib_dir.to_string_lossy().to_string();
             if let Ok(existing) = std::env::var("LD_LIBRARY_PATH") {
                 if !existing.is_empty() {
@@ -475,15 +526,22 @@ impl Actor {
                 }
             }
             cmd.env("LD_LIBRARY_PATH", libs);
+            // macOS ищет dylib по DYLD_LIBRARY_PATH.
+            #[cfg(target_os = "macos")]
+            {
+                cmd.env("DYLD_LIBRARY_PATH", &libs);
+            }
         }
 
         storage::append_log(
             &self.paths.server_log(),
             &format!(
-                "Запуск: {} -m {:?} --port {port} -c {} (шардов: {})",
+                "Запуск [{}]: {} -m {:?} --port {port} -c {} -t {} (шардов: {})",
+                params.backend.label(),
                 exe.display(),
                 entry.shards[0],
                 params.ctx_size,
+                params.threads,
                 entry.shards.len()
             ),
         );
@@ -682,4 +740,141 @@ fn kill_orphan(paths: &Paths) {
 /// Публичная уборка сироты: вызывается при старте CLI-команд и GUI.
 pub fn cleanup_orphan(paths: &Paths) {
     kill_orphan(paths);
+}
+
+/// Результат планирования памяти: дополнительные флаги и пояснение.
+struct MemoryPlan {
+    args: Vec<String>,
+    note: Option<String>,
+}
+
+/// Подбирает контекст и число слоёв под ручные лимиты RAM/VRAM.
+///
+/// Логика:
+/// - бюджет RAM ограничивает контекст (веса + KV-кэш);
+/// - бюджет VRAM ограничивает число слоёв на GPU и подсказывает `--fit-target`;
+/// - если метаданные модели недоступны, используются значения из настроек как есть.
+fn plan_memory(entry: &crate::models::ModelEntry, params: &ServerParams) -> MemoryPlan {
+    let mut args = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+
+    // llama.cpp сам подстраивается под VRAM, если задать целевой запас.
+    if params.vram_limit_mib > 0 {
+        args.push("--fit".to_string());
+        args.push("on".to_string());
+        args.push("--fit-target".to_string());
+        args.push(params.vram_limit_mib.to_string());
+        notes.push(format!("VRAM ≤ {} МиБ", params.vram_limit_mib));
+    }
+
+    let meta = crate::gguf::read_meta(
+        entry
+            .shards
+            .first()
+            .map(|p| p.as_path())
+            .unwrap_or_else(|| std::path::Path::new("")),
+    );
+    let Some(meta) = meta else {
+        if !notes.is_empty() {
+            return MemoryPlan {
+                args,
+                note: Some(notes.join("; ")),
+            };
+        }
+        return MemoryPlan {
+            args,
+            note: None,
+        };
+    };
+
+    let weights = entry.size;
+    // Бюджет RAM: явный лимит либо половина доступной памяти.
+    let ram_budget = if params.ram_limit_mib > 0 {
+        params.ram_limit_mib as u64 * 1024 * 1024
+    } else {
+        crate::hardware::detect().ram_bytes / 2
+    };
+
+    if ram_budget > 0 {
+        let safe_ctx = crate::gguf::max_ctx_for_budget(&meta, weights, ram_budget);
+        // Не увеличиваем контекст сверх заданного пользователем, только ограничиваем.
+        if safe_ctx < params.ctx_size {
+            args.push("-c".to_string());
+            args.push(safe_ctx.to_string());
+            notes.push(format!(
+                "контекст снижен до {safe_ctx} (RAM ≤ {} МиБ)",
+                ram_budget / 1024 / 1024
+            ));
+        } else {
+            notes.push("RAM в норме".to_string());
+        }
+    } else if weights > 0 {
+        notes.push(format!(
+            "веса {} без учёта RAM",
+            crate::models::human_size(weights)
+        ));
+    }
+
+    // Слои на GPU: только если пользователь не задал точное число.
+    if params.backend == crate::config::Backend::Gpu && params.gpu_layers < 0 {
+        let vram = if params.vram_limit_mib > 0 {
+            params.vram_limit_mib as u64 * 1024 * 1024
+        } else {
+            crate::hardware::detect().vram_bytes
+        };
+        if vram > 0 && meta.n_layers > 0 {
+            let kv_reserve = meta.kv_bytes_per_token(2).saturating_mul(params.ctx_size as u64);
+            let usable = vram.saturating_sub(kv_reserve);
+            let layers = crate::gguf::layers_for_vram(&meta, weights, usable);
+            if layers > 0 && layers < meta.n_layers {
+                args.push("-ngl".to_string());
+                args.push(layers.to_string());
+                notes.push(format!("{layers}/{} слоёв на GPU", meta.n_layers));
+            } else if layers >= meta.n_layers {
+                notes.push("вся модель помещается на GPU".to_string());
+            }
+        }
+    }
+
+    MemoryPlan {
+        args,
+        note: if notes.is_empty() {
+            None
+        } else {
+            Some(notes.join("; "))
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry_with_size(size: u64) -> crate::models::ModelEntry {
+        crate::models::ModelEntry {
+            name: "test.gguf".to_string(),
+            shards: vec![std::path::PathBuf::from("missing.gguf")],
+            size,
+            total: 1,
+            complete: true,
+        }
+    }
+
+    #[test]
+    fn vram_limit_maps_to_fit_target() {
+        let params = ServerParams {
+            vram_limit_mib: 4096,
+            ..Default::default()
+        };
+        let plan = plan_memory(&entry_with_size(0), &params);
+        assert!(plan.args.windows(2).any(|w| w[0] == "--fit-target" && w[1] == "4096"));
+        assert!(plan.args.windows(2).any(|w| w[0] == "--fit" && w[1] == "on"));
+    }
+
+    #[test]
+    fn no_limits_produces_no_args() {
+        let params = ServerParams::default();
+        let plan = plan_memory(&entry_with_size(0), &params);
+        assert!(plan.args.is_empty());
+    }
 }

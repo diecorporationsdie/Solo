@@ -5,11 +5,16 @@
 mod client;
 mod cli;
 mod config;
+mod filedialog;
+mod gguf;
+mod hardware;
+mod icons;
 mod llama_runner;
 mod models;
 mod runtime;
 mod storage;
 mod tasks;
+mod tools;
 mod ui;
 mod ui_settings;
 mod ui_tasks;

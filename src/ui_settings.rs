@@ -3,6 +3,9 @@
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
 
 use crate::config::{AgentProfile, OutputMode};
+use crate::config::Backend;
+use crate::hardware;
+use crate::icons::{self, Icon};
 use crate::models;
 use crate::storage;
 use crate::ui::{truncate, SoloApp, ACCENT, BORDER, MUTED, PANEL, PANEL_2, PANEL_3, RED, TEXT, YELLOW};
@@ -111,6 +114,10 @@ pub fn show(app: &mut SoloApp, ctx: &egui::Context) {
 }
 
 fn model_tab(app: &mut SoloApp, ui: &mut egui::Ui) {
+    backend_section(app, ui);
+    ui.add_space(10.0);
+    tools_section(app, ui);
+    ui.add_space(10.0);
     section(ui, "Модель");
     let current_label = app
         .models
@@ -138,7 +145,7 @@ fn model_tab(app: &mut SoloApp, ui: &mut egui::Ui) {
                     "{}  ·  {}{}",
                     entry.label(),
                     models::human_size(entry.size),
-                    if entry.complete { "" } else { "  ⚠ неполная" }
+                                if entry.complete { "" } else { "  (неполная)" }
                 );
                 if ui
                     .selectable_label(app.config.model == entry.name, label)
@@ -155,12 +162,12 @@ fn model_tab(app: &mut SoloApp, ui: &mut egui::Ui) {
     }
 
     ui.horizontal(|ui| {
-        if ui.button("⟳ Обновить список").clicked() {
+        if ui.button("Обновить список").clicked() {
             app.refresh_models();
             app.settings.status_message =
                 Some((format!("Найдено моделей: {}", app.models.len()), true));
         }
-        if ui.button("↻ Перезапустить сервер").clicked() {
+        if ui.button("Перезапустить сервер").clicked() {
             app.request_restart();
         }
         if let Some(entry) = app.models.iter().find(|m| m.name == app.config.model) {
@@ -374,7 +381,7 @@ fn agents_tab(app: &mut SoloApp, ui: &mut egui::Ui) {
             app.settings.new_agent_name.clear();
             app.save_config_now();
         }
-        if ui.button("⧉").on_hover_text("Дублировать профиль").clicked() {
+        if ui.button("Дублировать").on_hover_text("Дублировать профиль").clicked() {
             if let Some(source) = app.config.agents.get(app.settings.selected_agent).cloned() {
                 let mut copy = source;
                 copy.name = format!("{} (копия)", copy.name);
@@ -385,7 +392,7 @@ fn agents_tab(app: &mut SoloApp, ui: &mut egui::Ui) {
             }
         }
         if app.config.agents.len() > 1
-            && ui.button("✕").on_hover_text("Удалить профиль").clicked()
+            && ui.button("Удалить").on_hover_text("Удалить профиль").clicked()
         {
             let removed = app.config.agents.remove(app.settings.selected_agent);
             if app.config.active_agent == removed.name {
@@ -592,7 +599,7 @@ fn data_tab(app: &mut SoloApp, ui: &mut egui::Ui) {
 
     ui.add_space(10.0);
     ui.horizontal(|ui| {
-        if ui.button("🧹 Очистить логи").clicked() {
+        if ui.button("Очистить логи").clicked() {
             match storage::clear_logs(&app.paths) {
                 Ok(count) => {
                     app.settings.status_message =
@@ -636,7 +643,7 @@ fn data_tab(app: &mut SoloApp, ui: &mut egui::Ui) {
     ui.add_space(6.0);
     if !app.settings.confirm_delete_all {
         if ui
-            .button(RichText::new("🗑 Удалить все чаты").color(RED))
+            .button(RichText::new("Удалить все чаты").color(RED))
             .clicked()
         {
             app.settings.confirm_delete_all = true;
@@ -743,4 +750,311 @@ fn section(ui: &mut egui::Ui, title: &str) {
     ui.label(RichText::new(title).size(13.5).strong().color(ACCENT));
     ui.add_space(2.0);
     let _ = (PANEL, PANEL_2, Margin::ZERO);
+}
+
+/// Тумблер CPU/GPU и ручные лимиты памяти.
+fn backend_section(app: &mut SoloApp, ui: &mut egui::Ui) {
+    section(ui, "Движок: CPU или GPU");
+
+    let hw = hardware::detect();
+    let cpu_available = app.paths.llama_server_for(Backend::Cpu).is_some();
+    let gpu_available = app.paths.llama_server_for(Backend::Gpu).is_some();
+
+    let mut new_backend = app.config.backend;
+    ui.horizontal(|ui| {
+        for backend in Backend::all() {
+            let available = match backend {
+                Backend::Cpu => cpu_available,
+                Backend::Gpu => gpu_available,
+            };
+            let active = app.config.backend == backend;
+            let _icon = match backend {
+                Backend::Cpu => Icon::Cpu,
+                Backend::Gpu => Icon::Gpu,
+            };
+            let fill = if active { PANEL_3 } else { Color32::TRANSPARENT };
+            let color = if !available {
+                MUTED
+            } else if active {
+                TEXT
+            } else {
+                MUTED
+            };
+            let button = egui::Button::new(
+                RichText::new(backend.label())
+                    .size(13.0)
+                    .strong()
+                    .color(color),
+            )
+            .fill(fill)
+            .stroke(Stroke::new(
+                1.0_f32,
+                if active { ACCENT } else { BORDER },
+            ))
+            .corner_radius(CornerRadius::same(6))
+            .min_size(egui::vec2(96.0, 30.0));
+            let response = ui.add_enabled(available, button);
+            if available && response.clicked() {
+                new_backend = backend;
+            }
+            let tooltip = if available {
+                format!("Использовать ./llama/{}/", backend.folder())
+            } else {
+                format!(
+                    "Не найдено ./llama/{}/ — положите бинарники llama.cpp туда",
+                    backend.folder()
+                )
+            };
+            let _ = icons::draw;
+            response.on_hover_text(tooltip);
+            ui.add_space(4.0);
+        }
+
+        ui.add_space(8.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+        icons::draw(
+            ui.painter(),
+            match app.config.backend {
+                Backend::Cpu => Icon::Cpu,
+                Backend::Gpu => Icon::Gpu,
+            },
+            rect,
+            ACCENT,
+            1.5,
+        );
+        ui.label(
+            RichText::new(format!(
+                "{} · {}",
+                app.config.backend.label(),
+                hardware::summary()
+            ))
+            .size(10.5)
+            .color(MUTED),
+        );
+    });
+
+    if new_backend != app.config.backend {
+        app.config.backend = new_backend;
+        app.save_config_now();
+        app.request_restart();
+    }
+
+    // Подсказка о раскладке папок.
+    ui.label(
+        RichText::new(format!(
+            "llama/cpu: {}   ·   llama/gpu: {}",
+            if cpu_available { "найден" } else { "нет" },
+            if gpu_available { "найден" } else { "нет" }
+        ))
+        .size(10.0)
+        .color(MUTED),
+    );
+
+    ui.add_space(8.0);
+    section(ui, "Лимиты памяти");
+
+    let mut dirty = false;
+
+    // VRAM: слайдер ограничен реальным объёмом, если он известен.
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Лимит GPU").size(12.0));
+        let max_mib = if hw.vram_bytes > 0 {
+            hw.vram_mib() as u32
+        } else {
+            24576
+        };
+        let mut value = app.config.vram_limit_mib;
+        let slider = egui::Slider::new(&mut value, 0..=max_mib.max(1024))
+            .suffix(" МиБ")
+            .custom_formatter(|n, _| {
+                if n <= 0.0 {
+                    "авто".to_string()
+                } else {
+                    format!("{:.0} МиБ", n)
+                }
+            });
+        if ui.add(slider).changed() {
+            app.config.vram_limit_mib = value;
+            dirty = true;
+        }
+        if ui
+            .button("авто")
+            .on_hover_text("Определить по данным системы")
+            .clicked()
+        {
+            app.config.vram_limit_mib = 0;
+            dirty = true;
+        }
+    });
+    ui.label(
+        RichText::new(if hw.vram_bytes > 0 {
+            format!(
+                "Доступно видеопамяти: {} МиБ. Лимит ограничивает --fit llama.cpp.",
+                hw.vram_mib()
+            )
+        } else {
+            "Объём VRAM не определён — оставьте «авто», llama.cpp подберёт сам.".to_string()
+        })
+        .size(10.0)
+        .color(MUTED),
+    );
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Лимит RAM").size(12.0));
+        let max_mib = if hw.ram_bytes > 0 {
+            hw.ram_mib() as u32
+        } else {
+            65536
+        };
+        let mut value = app.config.ram_limit_mib;
+        let slider = egui::Slider::new(&mut value, 0..=max_mib.max(2048))
+            .suffix(" МиБ")
+            .custom_formatter(|n, _| {
+                if n <= 0.0 {
+                    "авто".to_string()
+                } else {
+                    format!("{:.0} МиБ", n)
+                }
+            });
+        if ui.add(slider).changed() {
+            app.config.ram_limit_mib = value;
+            dirty = true;
+        }
+        if ui
+            .button("авто")
+            .on_hover_text("Половина доступной памяти")
+            .clicked()
+        {
+            app.config.ram_limit_mib = 0;
+            dirty = true;
+        }
+    });
+    ui.label(
+        RichText::new(if hw.ram_bytes > 0 {
+            format!(
+                "Всего RAM: {} МиБ, свободно {} МиБ. Лимит задаёт бюджет под веса и KV-кэш.",
+                hw.ram_mib(),
+                hw.ram_available / 1024 / 1024
+            )
+        } else {
+            "Объём RAM не определён — действует режим «авто».".to_string()
+        })
+        .size(10.0)
+        .color(MUTED),
+    );
+
+    ui.add_space(4.0);
+    if ui
+        .checkbox(
+            &mut app.config.use_mlock,
+            RichText::new("Держать модель в RAM без свопа (--mlock)").size(11.5),
+        )
+        .on_hover_text("Ускоряет работу, но требует достаточно свободной RAM")
+        .changed()
+    {
+        dirty = true;
+    }
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if ui
+            .button("Сбросить лимиты")
+            .on_hover_text("Вернуть авто-режим для GPU и RAM")
+            .clicked()
+        {
+            app.config.vram_limit_mib = 0;
+            app.config.ram_limit_mib = 0;
+            app.config.use_mlock = false;
+            dirty = true;
+        }
+        if ui
+            .button("Подставить рекомендованные")
+            .on_hover_text("90% VRAM и половина свободной RAM")
+            .clicked()
+        {
+            app.config.vram_limit_mib = hw.default_vram_limit_mib();
+            app.config.ram_limit_mib = hw.default_ram_limit_mib();
+            dirty = true;
+        }
+    });
+
+    if dirty {
+        app.save_config_now();
+    }
+}
+
+/// Инструменты модели: список ./tools/ и переключатель.
+fn tools_section(app: &mut SoloApp, ui: &mut egui::Ui) {
+    section(ui, "Инструменты модели (./tools/)");
+
+    let mut changed = ui
+        .checkbox(
+            &mut app.config.tools_enabled,
+            RichText::new("Разрешить модели вызывать инструменты").size(11.5),
+        )
+        .on_hover_text("Поиск по файлам, чтение, git — только чтение, без записи на диск")
+        .changed();
+
+    ui.horizontal(|ui| {
+        if ui.button("Обновить список").clicked() {
+            app.tools.reload();
+        }
+        ui.label(
+            RichText::new(format!(
+                "{} инструмент(ов) · {}",
+                app.tools.enabled_specs().len(),
+                app.paths.tools_dir().display()
+            ))
+            .size(10.0)
+            .color(MUTED),
+        );
+    });
+
+    if app.tools.specs.is_empty() {
+        ui.label(
+            RichText::new("Спецификации не найдены — они создадутся при первом запуске.")
+                .size(10.5)
+                .color(MUTED),
+        );
+    } else {
+        let specs: Vec<(String, String, bool)> = app
+            .tools
+            .specs
+            .iter()
+            .map(|s| (s.name.clone(), s.description.clone(), s.enabled))
+            .collect();
+        let mut toggled: Option<(String, bool)> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("tools_list")
+            .max_height(170.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (name, description, enabled) in &specs {
+                    let mut value = *enabled;
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut value, RichText::new(name).size(11.5).monospace())
+                            .on_hover_text(description)
+                            .changed()
+                        {
+                            toggled = Some((name.clone(), value));
+                        }
+                        ui.label(
+                            RichText::new(crate::ui::truncate(description, 68))
+                                .size(10.0)
+                                .color(MUTED),
+                        );
+                    });
+                }
+            });
+        if let Some((name, value)) = toggled {
+            app.tools.set_enabled(&name, value);
+            changed = true;
+        }
+    }
+
+    if changed {
+        app.save_config_now();
+    }
 }

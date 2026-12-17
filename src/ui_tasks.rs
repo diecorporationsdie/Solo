@@ -200,10 +200,14 @@ fn header(app: &mut SoloApp, ui: &mut egui::Ui) {
                 );
                 app.editor.load(&task, true);
             }
-            if ui
-                .button(RichText::new("⟳").size(13.0))
-                .on_hover_text("Перечитать tasks.toml")
-                .clicked()
+            if crate::icons::toolbar_button(
+                ui,
+                crate::icons::Icon::Refresh,
+                22.0,
+                TEXT,
+                "Перечитать tasks.toml",
+            )
+            .clicked()
             {
                 if let Some(engine) = &app.core.tasks {
                     engine.reload();
@@ -280,17 +284,25 @@ fn list(app: &mut SoloApp, ui: &mut egui::Ui) {
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
-                                if ui
-                                    .button(RichText::new("🗑").size(12.0))
-                                    .on_hover_text("Удалить задачу")
-                                    .clicked()
+                                if crate::icons::toolbar_button(
+                                    ui,
+                                    crate::icons::Icon::Trash,
+                                    22.0,
+                                    RED,
+                                    "Удалить задачу",
+                                )
+                                .clicked()
                                 {
                                     remove = Some(task.id.clone());
                                 }
-                                if ui
-                                    .button(RichText::new("✎").size(12.0))
-                                    .on_hover_text("Редактировать")
-                                    .clicked()
+                                if crate::icons::toolbar_button(
+                                    ui,
+                                    crate::icons::Icon::Edit,
+                                    22.0,
+                                    TEXT,
+                                    "Редактировать",
+                                )
+                                .clicked()
                                 {
                                     edit = Some(task.clone());
                                 }
@@ -300,7 +312,7 @@ fn list(app: &mut SoloApp, ui: &mut egui::Ui) {
                                     .add_enabled(
                                         !running,
                                         egui::Button::new(
-                                            RichText::new("▶ Сейчас")
+                                            RichText::new("Сейчас")
                                                 .size(12.0)
                                                 .color(if running { MUTED } else { ACCENT }),
                                         ),
@@ -682,7 +694,7 @@ fn editor_window(app: &mut SoloApp, ctx: &egui::Context) {
                     }
                     _ => {
                         ui.label(
-                            RichText::new("Задача запускается только вручную — кнопкой ▶ или CLI.")
+                            RichText::new("Задача запускается только вручную — кнопкой «Сейчас» или через CLI.")
                                 .size(10.5)
                                 .color(MUTED),
                         );

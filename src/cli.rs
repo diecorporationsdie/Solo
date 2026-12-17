@@ -40,6 +40,18 @@ pub struct GlobalFlags {
     /// Чистый запуск: очистить логи и не писать историю.
     #[arg(long, global = true)]
     pub clean: bool,
+    /// Движок: cpu или gpu (папки ./llama/cpu и ./llama/gpu).
+    #[arg(long, global = true, value_name = "MODE")]
+    pub backend: Option<String>,
+    /// Потоки CPU (`-t`).
+    #[arg(long, global = true, value_name = "N")]
+    pub threads: Option<u32>,
+    /// Лимит VRAM в МиБ (0 — авто).
+    #[arg(long, global = true, value_name = "MIB")]
+    pub vram: Option<u32>,
+    /// Лимит RAM в МиБ (0 — авто).
+    #[arg(long, global = true, value_name = "MIB")]
+    pub ram: Option<u32>,
 }
 
 #[derive(Parser, Debug)]
@@ -250,6 +262,21 @@ fn prompt_is_present(prompt: &Option<String>) -> bool {
 }
 
 fn apply_flag_overrides(config: &mut AppConfig, flags: &GlobalFlags) -> Result<()> {
+    if let Some(backend) = &flags.backend {
+        let parsed = crate::config::Backend::parse(backend).ok_or_else(|| {
+            anyhow!("Неизвестный режим «{backend}». Допустимо: cpu, gpu")
+        })?;
+        config.backend = parsed;
+    }
+    if let Some(threads) = flags.threads {
+        config.threads = threads.max(1);
+    }
+    if let Some(vram) = flags.vram {
+        config.vram_limit_mib = vram;
+    }
+    if let Some(ram) = flags.ram {
+        config.ram_limit_mib = ram;
+    }
     if let Some(model) = &flags.model {
         let models = models::scan(&config_models_dir());
         if let Some(entry) = models::find(&models, model) {
@@ -288,13 +315,21 @@ fn config_models_dir() -> std::path::PathBuf {
 }
 
 fn print_models(paths: &Paths, config: &AppConfig) {
-    let server = paths.llama_server();
-    match &server {
-        Some(path) => println!("llama-server: {}", path.display()),
-        None => println!(
-            "llama-server: НЕ НАЙДЕН (ожидается {})",
-            paths.llama_dir().display()
-        ),
+    // Показываем оба бэкенда: какой настроен и какие вообще доступны.
+    for backend in crate::config::Backend::all() {
+        let marker = if config.backend == backend { " ← активный" } else { "" };
+        match paths.llama_server_for(backend) {
+            Some(path) => println!(
+                "llama-server [{}]: {}{marker}",
+                backend.label(),
+                path.display()
+            ),
+            None => println!(
+                "llama-server [{}]: НЕ НАЙДЕН (ожидается {}){marker}",
+                backend.label(),
+                paths.llama_dir_resolved(backend).display()
+            ),
+        }
     }
     let found = models::scan(&paths.models_dir());
     if found.is_empty() {
@@ -322,14 +357,7 @@ fn print_models(paths: &Paths, config: &AppConfig) {
 }
 
 fn server_params(config: &AppConfig) -> ServerParams {
-    ServerParams {
-        threads: config.threads,
-        gpu_layers: config.gpu_layers,
-        ctx_size: config.ctx_size,
-        host: config.host.clone(),
-        port: config.port,
-        extra_args: config.extra_args.clone(),
-    }
+    config.server_params(config.ctx_size)
 }
 
 /// Готовит сервер и возвращает активный статус.
@@ -419,6 +447,7 @@ async fn single_shot(
             stop: profile.stop.clone(),
             output_mode: profile.output_mode,
             stream: true,
+            ..Default::default()
         };
 
         let client = LlamaClient::new(status.base_url(), status.model.clone());
@@ -447,6 +476,7 @@ async fn single_shot(
                 }
                 StreamEvent::Started | StreamEvent::Done(_) => {}
                 StreamEvent::Cancelled => {}
+                StreamEvent::ToolCall(_) => {}
             }
         }
         let _ = writeln!(out);

@@ -40,6 +40,48 @@ impl OutputMode {
     }
 }
 
+/// Какой движок llama.cpp запускать: CPU-сборку или GPU-сборку.
+///
+/// Бинарники лежат в `./llama/cpu/` и `./llama/gpu/`, переключаются тумблером
+/// в настройках. Позволяет держать рядом версию с CUDA/ROCm/Metal и обычную.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    /// `./llama/cpu` — обычная сборка, только CPU.
+    #[default]
+    Cpu,
+    /// `./llama/gpu` — сборка с CUDA / ROCm / Metal / Vulkan.
+    Gpu,
+}
+
+impl Backend {
+    pub fn folder(&self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU",
+            Self::Gpu => "GPU",
+        }
+    }
+
+    pub fn all() -> [Self; 2] {
+        [Self::Cpu, Self::Gpu]
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "cpu" => Some(Self::Cpu),
+            "gpu" | "cuda" | "rocm" | "metal" | "vulkan" => Some(Self::Gpu),
+            _ => None,
+        }
+    }
+}
+
 /// Пресет агента: системный промпт + формат вывода + лимиты.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentProfile {
@@ -97,12 +139,28 @@ pub struct AppConfig {
     /// Имя активной модели (имя файла .gguf из ./models/).
     #[serde(default)]
     pub model: String,
-    /// Потоки CPU (`-t`). 0 — авто (флаг не передаётся).
+    /// Активный бэкенд: `./llama/cpu` или `./llama/gpu`.
     #[serde(default)]
+    pub backend: Backend,
+    /// Потоки CPU (`-t`). 0 — авто. По умолчанию 4: на слабых машинах это
+    /// заметно быстрее «авто», которое на 2-ядерных CPU отдаёт 1–2 потока.
+    #[serde(default = "default_threads")]
     pub threads: u32,
-    /// Слои GPU (`-ngl`).
-    #[serde(default)]
+    /// Слои GPU (`-ngl`). -1 — авто: подобрать под лимит VRAM.
+    #[serde(default = "default_gpu_layers")]
     pub gpu_layers: i32,
+    /// Ручной лимит VRAM в МиБ. 0 — авто (по данным драйвера).
+    #[serde(default)]
+    pub vram_limit_mib: u32,
+    /// Ручной лимит RAM под модель в МиБ. 0 — авто (половина свободной).
+    #[serde(default)]
+    pub ram_limit_mib: u32,
+    /// Держать модель в RAM без свопа (`--mlock`).
+    #[serde(default)]
+    pub use_mlock: bool,
+    /// Разрешить модели вызывать инструменты из ./tools/.
+    #[serde(default = "default_true")]
+    pub tools_enabled: bool,
     /// Размер контекста (`-c`).
     #[serde(default = "default_ctx")]
     pub ctx_size: u32,
@@ -142,6 +200,12 @@ pub struct AppConfig {
 fn default_ctx() -> u32 {
     4096
 }
+fn default_threads() -> u32 {
+    4
+}
+fn default_gpu_layers() -> i32 {
+    -1
+}
 fn default_temperature() -> f32 {
     0.7
 }
@@ -165,8 +229,13 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             model: String::new(),
-            threads: 0,
-            gpu_layers: 0,
+            backend: Backend::Cpu,
+            threads: default_threads(),
+            gpu_layers: default_gpu_layers(),
+            vram_limit_mib: 0,
+            ram_limit_mib: 0,
+            use_mlock: false,
+            tools_enabled: true,
             ctx_size: default_ctx(),
             temperature: default_temperature(),
             top_p: default_top_p(),
@@ -235,6 +304,12 @@ impl AppConfig {
         self.temperature = self.temperature.clamp(0.0, 2.0);
         self.top_p = self.top_p.clamp(0.0, 1.0);
         self.gpu_layers = self.gpu_layers.clamp(-1, 999);
+        // 0 потоков означало бы «авто», но на слабых машинах это медленнее,
+        // поэтому дефолт всегда конкретный.
+        if self.threads == 0 {
+            self.threads = default_threads();
+        }
+        self.threads = self.threads.min(cpu_threads_max());
         if self.max_tokens == 0 {
             self.max_tokens = default_max_tokens();
         }
@@ -262,4 +337,40 @@ impl AppConfig {
             self.agent(name).cloned().unwrap_or_else(|| self.active_profile())
         }
     }
+
+    /// GPU-режим требует `-ngl`, иначе все слои останутся на CPU.
+    pub fn effective_gpu_layers(&self) -> i32 {
+        match self.backend {
+            Backend::Cpu => 0,
+            // -1 = авто: llama.cpp сам подберёт число слоёв под устройство.
+            Backend::Gpu => self.gpu_layers,
+        }
+    }
+
+    /// Параметры запуска llama-server для этого конфига.
+    ///
+    /// Единственная точка сборки: GUI, CLI и задачи используют её, чтобы
+    /// бэкенд и лимиты памяти не расходились между режимами.
+    pub fn server_params(&self, ctx_size: u32) -> crate::llama_runner::ServerParams {
+        crate::llama_runner::ServerParams {
+            backend: self.backend,
+            threads: self.threads,
+            gpu_layers: self.effective_gpu_layers(),
+            ctx_size,
+            host: self.host.clone(),
+            port: self.port,
+            vram_limit_mib: self.vram_limit_mib,
+            ram_limit_mib: self.ram_limit_mib,
+            use_mlock: self.use_mlock,
+            extra_args: self.extra_args.clone(),
+        }
+    }
+}
+
+/// Разумный верхний предел потоков — число логических ядер CPU.
+pub fn cpu_threads_max() -> u32 {
+    std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(4)
+        .max(1)
 }

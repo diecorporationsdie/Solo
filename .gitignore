@@ -16,9 +16,12 @@ llama/*.so
 llama/*.dylib
 llama/llama-server
 llama/*.log
+llama/cpu/
+llama/gpu/
 
 # Пользовательские данные, кэш и логи
 data/
+tools/
 *.log
 .DS_Store
 Thumbs.db

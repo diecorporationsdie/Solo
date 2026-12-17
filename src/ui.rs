@@ -9,6 +9,7 @@ use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 
 use crate::client::{ChatOutcome, ChatRequest, RequestMessage, StreamEvent};
 use crate::config::{AgentProfile, AppConfig, OutputMode};
+use crate::icons::{self, Icon};
 use crate::llama_runner::{Phase, ServerParams, ServerStatus};
 use crate::models::{self, ModelEntry};
 use crate::runtime::Core;
@@ -36,6 +37,45 @@ pub enum View {
     Chat,
     Tasks,
 }
+
+/// Файл, прикреплённый к сообщению.
+///
+/// Содержимое читается сразу при добавлении: пользователь должен видеть,
+/// что реально уйдёт модели, а не надеяться, что файл прочитается потом.
+#[derive(Debug, Clone)]
+struct Attachment {
+    /// Полный путь — показывается в подсказке.
+    path: std::path::PathBuf,
+    /// Имя файла для чипа.
+    name: String,
+    /// Прочитанный текст (обрезан при превышении лимита).
+    content: String,
+    /// Размер исходного файла в байтах.
+    size: u64,
+    /// Текст был обрезан по лимиту.
+    truncated: bool,
+    /// Не удалось прочитать как UTF-8 — содержимое бинарное/в другой кодировке.
+    binary: bool,
+}
+
+impl Attachment {
+    /// Метка для чипа в интерфейсе.
+    fn chip_label(&self) -> String {
+        let mut label = self.name.clone();
+        if self.truncated {
+            label.push('…');
+        }
+        if self.binary {
+            label.push_str(" (бинарь)");
+        }
+        label
+    }
+}
+
+/// Максимальный размер одного файла, который показываем модели.
+const ATTACH_MAX_BYTES: u64 = 512 * 1024;
+/// Суммарный лимит вложений на одно сообщение.
+const ATTACH_TOTAL_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Событие стриминга, прилетающее в UI.
 struct LiveStream {
@@ -65,6 +105,8 @@ enum ScrollTarget {
 struct Rename {
     id: String,
     buffer: String,
+    /// Фокус запрашиваем один раз — иначе `lost_focus()` не срабатывает никогда.
+    focus_requested: bool,
 }
 
 pub struct SoloApp {
@@ -97,10 +139,28 @@ pub struct SoloApp {
     status: ServerStatus,
     last_status_poll: Instant,
     pub task_state: TaskState,
+    /// Реестр инструментов модели (./tools/).
+    pub tools: crate::tools::ToolRegistry,
+    /// История вызовов инструментов в текущем чате (для отображения).
+    pub tool_log: Vec<crate::tools::ToolOutput>,
     pub show_logs: bool,
     pub logs_cache: Vec<String>,
     /// Флаг, что модель/параметры менялись — требуется перезапуск сервера.
     pending_restart: bool,
+    /// Открыт ли быстрый выбор модели в топбаре.
+    model_picker_open: bool,
+    /// Файлы, прикреплённые к следующему сообщению.
+    attachments: Vec<Attachment>,
+    /// Ошибка загрузки файлов (показывается над полем ввода).
+    attach_error: Option<String>,
+    /// Канал от системного диалога выбора файлов.
+    picker_bridge: Option<std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>>,
+    /// Результаты выполняющихся инструментов: (канал, индекс сообщения, вызовы).
+    pending_tool_results: Option<(
+        tokio::sync::mpsc::UnboundedReceiver<Vec<crate::tools::ToolOutput>>,
+        usize,
+        Vec<crate::tools::ToolCall>,
+    )>,
 }
 
 impl SoloApp {
@@ -133,6 +193,7 @@ impl SoloApp {
         config = config_mut;
 
         let index = storage::scan_index(&paths);
+        let tools = crate::tools::ToolRegistry::load(&paths);
         let mut app = Self {
             paths: paths.clone(),
             core,
@@ -160,9 +221,16 @@ impl SoloApp {
             status: ServerStatus::default(),
             last_status_poll: Instant::now() - Duration::from_secs(5),
             task_state: TaskState::default(),
+            tools,
+            tool_log: Vec::new(),
             show_logs: false,
             logs_cache: Vec::new(),
             pending_restart: false,
+            model_picker_open: false,
+            attachments: Vec::new(),
+            attach_error: None,
+            picker_bridge: None,
+            pending_tool_results: None,
         };
 
         // Выбираем последний чат или создаём пустой.
@@ -172,6 +240,20 @@ impl SoloApp {
             app.new_chat();
         }
 
+        // Автовыбор бэкенда: если настроенный CPU-движок отсутствует, а GPU есть —
+        // переключаемся на доступный, чтобы приложение работало «из коробки».
+        if app.paths.llama_server_for(app.config.backend).is_none() {
+            if let Some(available) = app.paths.available_backend() {
+                eprintln!(
+                    "Solo: движок {} не найден, использую {}",
+                    app.config.backend.label(),
+                    available.label()
+                );
+                app.config.backend = available;
+                let _ = app.config.save(&app.paths);
+            }
+        }
+
         if app.config.auto_start && !app.config.model.is_empty() {
             let params = app.server_params();
             app.core.start(app.config.model.clone(), params);
@@ -179,15 +261,23 @@ impl SoloApp {
         app
     }
 
-    fn server_params(&self) -> ServerParams {
-        ServerParams {
-            threads: self.config.threads,
-            gpu_layers: self.config.gpu_layers,
-            ctx_size: self.config.ctx_size,
-            host: self.config.host.clone(),
-            port: self.config.port,
-            extra_args: self.config.extra_args.clone(),
+    /// Смена модели из топбара: сохраняет конфиг и перезапускает движок.
+    pub fn switch_model(&mut self, name: &str) {
+        if self.config.model == name {
+            return;
         }
+        if self.stream.is_some() {
+            self.set_toast("Идёт генерация — сменить модель можно после ответа");
+            return;
+        }
+        self.config.model = name.to_string();
+        self.save_config_now();
+        self.request_restart();
+        self.set_toast(format!("Модель: {}", pretty_model(name)));
+    }
+
+    fn server_params(&self) -> ServerParams {
+        self.config.server_params(self.config.ctx_size)
     }
 
     pub fn refresh_models(&mut self) {
@@ -302,6 +392,8 @@ impl SoloApp {
         self.chat = Some(chat);
         self.reload_index();
         self.input.clear();
+        self.attachments.clear();
+        self.attach_error = None;
         self.stick_bottom = true;
         self.pending_scroll = Some(ScrollTarget::Bottom);
         self.focus_input = true;
@@ -401,9 +493,20 @@ impl SoloApp {
 
         let text = std::mem::take(&mut self.input);
         let text = text.trim().to_string();
-        if text.is_empty() {
+        // Вложения уходят вместе с сообщением и очищаются после отправки.
+        let attachments = std::mem::take(&mut self.attachments);
+        if text.is_empty() && attachments.is_empty() {
+            self.attachments = attachments;
             return;
         }
+        // Текст запроса = промпт пользователя + содержимое приложенных файлов.
+        let payload = if attachments.is_empty() {
+            text.clone()
+        } else if text.is_empty() {
+            format!("Обработай приложенные файлы.{}", render_attachments(&attachments))
+        } else {
+            format!("{text}{}", render_attachments(&attachments))
+        };
 
         if self.chat.is_none() {
             self.new_chat();
@@ -418,7 +521,9 @@ impl SoloApp {
             chat.title = chat.derive_title();
         }
 
-        let mut user_msg = ChatMessage::new(Role::User, text.clone());
+        // В историю пишем полный payload: файлы должны быть видны модели
+        // и в последующих вопросах этого диалога.
+        let mut user_msg = ChatMessage::new(Role::User, payload.clone());
         user_msg.agent = Some(profile.name.clone());
         chat.messages.push(user_msg);
 
@@ -459,6 +564,17 @@ impl SoloApp {
             stop: profile.stop.clone(),
             output_mode: profile.output_mode,
             stream: true,
+            tools: if self.config.tools_enabled {
+                let tools = self.tools.to_openai_tools();
+                if tools.as_array().map(|a| a.is_empty()).unwrap_or(true) {
+                    None
+                } else {
+                    Some(tools)
+                }
+            } else {
+                None
+            },
+            tool_choice: None,
         };
 
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -546,6 +662,9 @@ impl SoloApp {
                     finished = true;
                     break;
                 }
+                Ok(StreamEvent::ToolCall(_)) => {
+                    // Вызовы приходят и в Done; отдельная реакция не нужна.
+                }
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                     finished = true;
@@ -586,6 +705,29 @@ impl SoloApp {
         let stream_chat_id = stream.chat_id.clone();
         let assistant_idx = stream.assistant_idx;
         self.stream = None;
+
+        // Запрос инструментов: сначала нативный function-calling, затем текстовый
+        // fallback для моделей, которые его не умеют (блок ```tool или строка TOOL:).
+        let mut tool_calls = done
+            .as_ref()
+            .map(|outcome| outcome.tool_calls.clone())
+            .unwrap_or_default();
+        if tool_calls.is_empty() && self.config.tools_enabled {
+            tool_calls = crate::tools::parse_text_calls(&partial);
+            if !tool_calls.is_empty() {
+                // Убираем служебный блок из текста, чтобы он не попал в историю.
+                if let Some(chat) = self.chat.as_mut() {
+                    if let Some(msg) = chat.messages.get_mut(assistant_idx) {
+                        msg.content = strip_tool_block(&msg.content);
+                    }
+                }
+            }
+        }
+        if !tool_calls.is_empty() && !cancelled {
+            self.handle_tool_calls(tool_calls, done.as_ref(), assistant_idx);
+            ctx.request_repaint();
+            return;
+        }
 
         if let Some(chat) = self.chat.as_mut() {
             if chat.id == stream_chat_id {
@@ -635,7 +777,215 @@ impl SoloApp {
 
     // ---------- Отрисовка ----------
 
-    fn top_bar(&mut self, ctx: &egui::Context) {
+    /// Исполняет инструменты, запрошенные моделью, и продолжает диалог с их выводом.
+    fn handle_tool_calls(
+        &mut self,
+        calls: Vec<crate::tools::ToolCall>,
+        outcome: Option<&ChatOutcome>,
+        assistant_idx: usize,
+    ) {
+        let status = self.core.runner.status();
+        if !status.is_ready() {
+            self.set_toast("llama-server не готов для продолжения с инструментом");
+            return;
+        }
+
+        // Показываем модель и её «намерение» в чате.
+        let intent = calls
+            .iter()
+            .map(|c| format!("{} {}", c.name, compact_args(&c.arguments)))
+            .collect::<Vec<_>>()
+            .join("; ");
+
+        if let Some(chat) = self.chat.as_mut() {
+            if let Some(msg) = chat.messages.get_mut(assistant_idx) {
+                if msg.content.trim().is_empty() {
+                    msg.content = format!("Вызываю инструменты: {intent}");
+                } else {
+                    msg.content.push_str(&format!("\n\nВызываю инструменты: {intent}"));
+                }
+            }
+            chat.touch();
+        }
+
+        // Исполняем последовательно (реестр дешёвый, вызовы read-only).
+        let registry = self.tools.clone();
+        let core = Arc::clone(&self.core);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let calls_for_stream = calls.clone();
+        core.spawn(async move {
+            let mut results = Vec::new();
+            for call in &calls_for_stream {
+                let output = registry.execute(call).await;
+                results.push(output);
+            }
+            let _ = tx.send(results);
+        });
+        self.pending_tool_results = Some((rx, assistant_idx, calls));
+        let _ = outcome;
+    }
+
+    /// Забирает результаты инструментов и запускает продолжение генерации.
+    fn poll_tool_results(&mut self, ctx: &egui::Context) {
+        let Some((rx, assistant_idx, calls)) = self.pending_tool_results.as_mut() else {
+            return;
+        };
+        let results = match rx.try_recv() {
+            Ok(results) => results,
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(40));
+                return;
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                self.pending_tool_results = None;
+                self.set_toast("Инструменты не выполнились");
+                return;
+            }
+        };
+        let assistant_idx = *assistant_idx;
+        let calls = calls.clone();
+        self.pending_tool_results = None;
+
+        for output in &results {
+            self.tool_log.push(output.clone());
+        }
+
+        // Добавляем результаты в чат как сообщение системы (видимое пользователю).
+        let summary = results
+            .iter()
+            .map(|r| {
+                format!(
+                    "**{}** → {}\n\n```\n{}\n```",
+                    r.name,
+                    if r.ok { "ok" } else { "ошибка" },
+                    crate::ui::truncate(&r.content, 1200)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if let Some(chat) = self.chat.as_mut() {
+            chat.messages.push(ChatMessage {
+                role: Role::System,
+                content: format!("Инструменты:\n\n{summary}"),
+                timestamp: storage::now_unix(),
+                agent: None,
+                model: None,
+                tok_per_sec: None,
+            });
+            chat.touch();
+        }
+        let _ = assistant_idx;
+        self.save_chat();
+
+        // Продолжаем генерацию с учётом результатов.
+        self.continue_with_tool_results(&calls, &results, ctx);
+    }
+
+    /// Отправляет модели результаты инструментов и дописывает ответ в тот же плейсхолдер.
+    fn continue_with_tool_results(
+        &mut self,
+        calls: &[crate::tools::ToolCall],
+        results: &[crate::tools::ToolOutput],
+        ctx: &egui::Context,
+    ) {
+        let status = self.core.runner.status();
+        if !status.is_ready() {
+            self.set_toast("llama-server остановился");
+            return;
+        }
+        let profile = self.active_profile();
+        let model = status.model.clone();
+
+        let Some(chat) = self.chat.as_mut() else {
+            return;
+        };
+
+        // Собираем историю + синтетический обмен tool-результатами.
+        let mut messages = Vec::new();
+        let system = crate::client::effective_system_prompt(&profile.system_prompt, profile.output_mode);
+        if !system.trim().is_empty() {
+            messages.push(RequestMessage::system(system));
+        }
+        let mut tool_block = String::new();
+        for (call, result) in calls.iter().zip(results.iter()) {
+            tool_block.push_str(&format!(
+                "[инструмент {} {}]\n{}\n\n",
+                call.name,
+                compact_args(&call.arguments),
+                result.content
+            ));
+        }
+        for msg in chat.messages.iter() {
+            if msg.role == Role::Assistant && msg.content.is_empty() {
+                continue;
+            }
+            match msg.role {
+                Role::User => messages.push(RequestMessage::user(msg.content.clone())),
+                Role::Assistant => messages.push(RequestMessage::assistant(msg.content.clone())),
+                Role::System => {}
+            }
+        }
+        messages.push(RequestMessage::user(format!(
+            "Результаты инструментов:\n\n{tool_block}\nПродолжи ответ, используя эти данные. \
+             Не выдумывай то, чего нет в выводе. Если данных достаточно — дай финальный ответ."
+        )));
+
+        let request = ChatRequest {
+            messages,
+            temperature: profile.temperature.unwrap_or(self.config.temperature),
+            top_p: self.config.top_p,
+            max_tokens: profile.max_tokens.unwrap_or(self.config.max_tokens),
+            stop: profile.stop.clone(),
+            output_mode: profile.output_mode,
+            stream: true,
+            tools: None, // в продолжении инструменты не предлагаем — избегаем циклов
+            tool_choice: None,
+        };
+
+        let mut placeholder = ChatMessage::new(Role::Assistant, String::new());
+        placeholder.agent = Some(profile.name.clone());
+        placeholder.model = Some(model.clone());
+        chat.messages.push(placeholder);
+        let next_idx = chat.messages.len() - 1;
+        let stream_chat_id = chat.id.clone();
+        chat.touch();
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::clone(&cancel);
+        let client = crate::client::LlamaClient::new(status.base_url(), model.clone());
+        let ctx_clone = ctx.clone();
+        self.core.spawn(async move {
+            tokio::select! {
+                result = client.stream(&request, Some(tx.clone())) => {
+                    if let Err(err) = result {
+                        let _ = tx.send(StreamEvent::Failed(format!("{err}")));
+                    }
+                }
+                _ = wait_cancel(cancel_flag) => {
+                    let _ = tx.send(StreamEvent::Cancelled);
+                }
+            }
+            ctx_clone.request_repaint();
+        });
+
+        self.stream = Some(LiveStream {
+            rx,
+            cancel,
+            started: Instant::now(),
+            chat_id: stream_chat_id,
+            assistant_idx: next_idx,
+            agent: profile.name.clone(),
+            model,
+            partial: String::new(),
+            reasoning: String::new(),
+            deltas: 0,
+        });
+        self.stick_bottom = true;
+        self.save_chat();
+    }
+
+fn top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top_bar")
             .exact_height(48.0)
             .frame(
@@ -662,15 +1012,37 @@ impl SoloApp {
                     ui.painter()
                         .circle_filled(dot_rect.center(), 4.0, color);
                     let name = pretty_model(&status.model);
-                    let label_text = if name.is_empty() {
-                        format!("llama-server · {label}")
+                    let backend = self.config.backend.label();
+                    let shown = if name.is_empty() {
+                        "выбрать модель".to_string()
                     } else {
-                        format!("{name} · {label}")
+                        name
                     };
-                    let resp = ui.label(RichText::new(label_text).size(13.0).color(MUTED));
-                    if let Some(err) = &status.error {
-                        resp.on_hover_text(err.as_str());
+
+                    // Клик по названию модели открывает выбор — не нужно лезть в настройки.
+                    let picker = egui::Button::new(
+                        RichText::new(format!("[{backend}] {shown}"))
+                            .size(13.0)
+                            .color(TEXT),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(4));
+                    let picker = ui.add(picker);
+                    let picker = if let Some(err) = &status.error {
+                        picker.on_hover_text(format!("{err}\n\nНажмите, чтобы выбрать модель"))
+                    } else {
+                        picker.on_hover_text("Нажмите, чтобы сменить модель")
+                    };
+                    if picker.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
+                    if picker.clicked() {
+                        self.model_picker_open = !self.model_picker_open;
+                    }
+                    model_picker_popup(self, ui);
+
+                    ui.label(RichText::new(format!("· {label}")).size(12.0).color(MUTED));
                     let tps = if self.stream.is_some() {
                         self.live_tps
                     } else {
@@ -691,7 +1063,7 @@ impl SoloApp {
 
                     ui.add_space(16.0);
                     // Переключатель режимов.
-                    if mode_button(ui, self.view == View::Chat, "💬 Чат") {
+                    if mode_button(ui, self.view == View::Chat, "Чат") {
                         self.view = View::Chat;
                     }
                     let active_tasks = self
@@ -701,46 +1073,66 @@ impl SoloApp {
                         .filter(|t| t.enabled && !matches!(t.schedule, ScheduleTrigger::Manual))
                         .count();
                     let task_label = if active_tasks > 0 {
-                        format!("⏱ Задачи ({active_tasks})")
+                        format!("Задачи ({active_tasks})")
                     } else {
-                        "⏱ Задачи".to_string()
+                        "Задачи".to_string()
                     };
                     if mode_button(ui, self.view == View::Tasks, &task_label) {
                         self.view = View::Tasks;
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button(RichText::new("⚙").size(16.0))
-                            .on_hover_text("Настройки")
-                            .clicked()
-                        {
+                        if icons::toolbar_button(ui, Icon::Gear, 26.0, TEXT, "Настройки").clicked() {
                             self.settings.open = !self.settings.open;
                         }
+                        icons::toolbar_button(ui, Icon::Brain, 22.0, MUTED, &format!(
+                            "Инструменты: {}",
+                            if self.config.tools_enabled {
+                                if self.tools.is_empty() {
+                                    "нет спецификаций".to_string()
+                                } else {
+                                    format!("{} включено", self.tools.enabled_specs().len())
+                                }
+                            } else {
+                                "выключены".to_string()
+                            }
+                        ));
                         ui.add_space(6.0);
                         let busy = matches!(self.status.phase, Phase::Starting | Phase::Stopping);
                         if busy {
                             ui.spinner();
                         }
-                        if ui
-                            .button(RichText::new("⟳").size(15.0))
-                            .on_hover_text("Перезапустить llama-server")
-                            .clicked()
+                        if icons::toolbar_button(
+                            ui,
+                            Icon::Refresh,
+                            24.0,
+                            TEXT,
+                            "Перезапустить llama-server",
+                        )
+                        .clicked()
                         {
                             self.restart_server();
                         }
-                        if ui
-                            .button(RichText::new("■").size(13.0))
-                            .on_hover_text("Остановить llama-server")
-                            .clicked()
+                        if icons::toolbar_button(
+                            ui,
+                            Icon::Stop,
+                            24.0,
+                            TEXT,
+                            "Остановить llama-server",
+                        )
+                        .clicked()
                         {
                             self.core.stop();
                             self.set_toast("llama-server остановлен");
                         }
-                        if ui
-                            .button(RichText::new("📄").size(14.0))
-                            .on_hover_text("Журнал llama-server")
-                            .clicked()
+                        if icons::toolbar_button(
+                            ui,
+                            Icon::Log,
+                            24.0,
+                            TEXT,
+                            "Журнал llama-server",
+                        )
+                        .clicked()
                         {
                             self.show_logs = !self.show_logs;
                             if self.show_logs {
@@ -823,19 +1215,30 @@ impl SoloApp {
                                     if let Some(rename) =
                                         self.rename.as_mut().filter(|r| r.id == entry.id)
                                     {
+                                        let edit_id = egui::Id::new(("rename_chat", &entry.id));
                                         let resp = ui.add(
                                             egui::TextEdit::singleline(&mut rename.buffer)
+                                                .id(edit_id)
                                                 .desired_width(f32::INFINITY)
                                                 .font(FontId::proportional(13.0)),
                                         );
-                                        resp.request_focus();
-                                        if resp.lost_focus()
-                                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                        {
+                                        // Фокус ставим только в первом кадре после входа в режим:
+                                        // повторный request_focus каждый кадр не даёт полю потерять
+                                        // фокус, и Enter/Esc никогда не обрабатываются.
+                                        if !rename.focus_requested {
+                                            resp.request_focus();
+                                            rename.focus_requested = true;
+                                        }
+                                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                        if enter {
                                             action = Some(SidebarAction::RenameCommit(
                                                 entry.id.clone(),
                                                 rename.buffer.clone(),
                                             ));
+                                        } else if escape || resp.lost_focus() {
+                                            // Клик мимо поля — просто выходим без сохранения.
+                                            action = Some(SidebarAction::RenameCancel);
                                         }
                                         ui.label(
                                             RichText::new("Enter — сохранить, Esc — отмена")
@@ -860,9 +1263,17 @@ impl SoloApp {
                                                     .size(10.5)
                                                     .color(MUTED),
                                             );
-                                            if entry.task_id.is_some() {
-                                                ui.label(
-                                                    RichText::new("⏱").size(10.0).color(YELLOW),
+                            if entry.task_id.is_some() {
+                                                let (rect, _) = ui.allocate_exact_size(
+                                                    Vec2::splat(11.0),
+                                                    Sense::hover(),
+                                                );
+                                                icons::draw(
+                                                    ui.painter(),
+                                                    Icon::Clock,
+                                                    rect,
+                                                    YELLOW,
+                                                    1.3,
                                                 );
                                             }
                                         });
@@ -899,12 +1310,6 @@ impl SoloApp {
                                 }
                             });
 
-                            if let Some(rename) = self.rename.as_ref().filter(|r| r.id == entry.id) {
-                                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                    let _ = rename;
-                                    action = Some(SidebarAction::RenameCancel);
-                                }
-                            }
                             ui.add_space(2.0);
                         }
                     });
@@ -914,7 +1319,11 @@ impl SoloApp {
                         SidebarAction::Open(id) => self.open_chat(&id),
                         SidebarAction::Delete(id) => self.delete_chat(&id),
                         SidebarAction::RenameStart(id, title) => {
-                            self.rename = Some(Rename { id, buffer: title });
+                            self.rename = Some(Rename {
+                                id,
+                                buffer: title,
+                                focus_requested: false,
+                            });
                         }
                         SidebarAction::RenameCommit(id, title) => {
                             if let Some(chat) = storage::load_chat(&self.paths.chat_file(&id)) {
@@ -955,6 +1364,150 @@ impl SoloApp {
                     );
                 });
             });
+    }
+
+    /// Полоса вложений над полем ввода: чипы файлов и кнопка «Прикрепить».
+    fn attachments_bar(&mut self, ui: &mut egui::Ui) {
+        // Файлы, перетащенные на окно (работает и на всё окно, и на поле ввода).
+        let dropped = ui.ctx().input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect::<Vec<_>>()
+        });
+        if !dropped.is_empty() {
+            self.add_attachments(dropped);
+        }
+
+        let mut remove: Option<usize> = None;
+        let mut add_requested = false;
+
+        ui.horizontal_wrapped(|ui| {
+            if icons::toolbar_button(
+                ui,
+                Icon::Plus,
+                20.0,
+                MUTED,
+                "Прикрепить файлы (или перетащите их в окно)",
+            )
+            .clicked()
+            {
+                add_requested = true;
+            }
+            let label = if self.attachments.is_empty() {
+                "Прикрепить файлы".to_string()
+            } else {
+                format!(
+                    "{} файл(ов) · {}",
+                    self.attachments.len(),
+                    models::human_size(attachments_total(&self.attachments))
+                )
+            };
+            ui.label(RichText::new(label).size(11.0).color(MUTED));
+
+            for (idx, item) in self.attachments.iter().enumerate() {
+                let chip = egui::Frame::new()
+                    .fill(PANEL_3)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(8, 3))
+                    .stroke(Stroke::new(1.0_f32, BORDER));
+                let response = chip
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(truncate(&item.chip_label(), 34))
+                                    .size(10.5)
+                                    .color(if item.binary { YELLOW } else { TEXT }),
+                            );
+                            if icons::toolbar_button(ui, Icon::Close, 14.0, MUTED, "Убрать").clicked()
+                            {
+                                remove = Some(idx);
+                            }
+                        });
+                    })
+                    .response;
+                response.on_hover_text(format!(
+                    "{}\n{}\n{}",
+                    item.path.display(),
+                    models::human_size(item.size),
+                    if item.binary {
+                        "бинарный — содержимое не передаётся"
+                    } else if item.truncated {
+                        "обрезан до 512 КБ"
+                    } else {
+                        "будет передан модели полностью"
+                    }
+                ));
+            }
+        });
+
+        if let Some(idx) = remove {
+            if idx < self.attachments.len() {
+                self.attachments.remove(idx);
+            }
+        }
+
+        if add_requested {
+            // rfd открывает системный диалог; держим его в отдельном потоке,
+            // чтобы окно не подвисало.
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.picker_bridge = Some(rx);
+            std::thread::spawn(move || {
+                let files = crate::filedialog::pick_files();
+                let _ = tx.send(files);
+            });
+        }
+
+        // Результат системного диалога.
+        let picked = self
+            .picker_bridge
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(files) = picked {
+            self.picker_bridge = None;
+            self.add_attachments(files);
+        }
+
+        if let Some(err) = self.attach_error.clone() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(err).size(10.0).color(RED));
+                if ui.small_button("скрыть").clicked() {
+                    self.attach_error = None;
+                }
+            });
+        }
+    }
+
+    /// Добавляет файлы во вложения с проверкой лимитов.
+    fn add_attachments(&mut self, paths: Vec<std::path::PathBuf>) {
+        let mut errors: Vec<String> = Vec::new();
+        for path in paths {
+            // Дубликаты по полному пути пропускаем.
+            if self.attachments.iter().any(|a| a.path == path) {
+                continue;
+            }
+            match read_attachment(&path) {
+                Ok(item) => {
+                    let total = attachments_total(&self.attachments) + item.size;
+                    if total > ATTACH_TOTAL_BYTES {
+                        errors.push(format!(
+                            "{}: превышен общий лимит {}",
+                            item.name,
+                            models::human_size(ATTACH_TOTAL_BYTES)
+                        ));
+                        continue;
+                    }
+                    self.attachments.push(item);
+                }
+                Err(err) => errors.push(err),
+            }
+        }
+        self.attach_error = if errors.is_empty() {
+            None
+        } else {
+            Some(truncate(&errors.join("; "), 200))
+        };
     }
 
     fn chat_panel(&mut self, ctx: &egui::Context) {
@@ -1018,13 +1571,16 @@ impl SoloApp {
                         });
                     if let Some(profile) = self.config.agent(&self.config.active_agent) {
                         if !profile.system_prompt.trim().is_empty() {
-                            ui.label(RichText::new("· system").size(10.5).color(MUTED))
+                    ui.label(RichText::new("system").size(10.5).color(MUTED))
                                 .on_hover_text(&profile.system_prompt);
                         }
                     }
                 });
 
                 ui.add_space(4.0);
+                // Вложения: чипы, кнопка «Прикрепить» и drag&drop на поле ввода.
+                self.attachments_bar(ui);
+                ui.add_space(2.0);
                 let editing = self.stream.is_none();
                 // Enter без модификаторов отправляет, Shift+Enter — перенос строки.
                 // События разбираем ДО TextEdit, чтобы забрать только «чистый» Enter:
@@ -1073,7 +1629,7 @@ impl SoloApp {
                 ui.horizontal(|ui| {
                     let streaming = self.stream.is_some();
                     let can_send = self.can_send();
-                    let send_text = if streaming { "■  Стоп" } else { "Отправить  ➤" };
+                    let send_text = if streaming { "Стоп" } else { "Отправить" };
                     let fill = if streaming {
                         Color32::from_rgb(0x4A, 0x2A, 0x2E)
                     } else if can_send {
@@ -1086,7 +1642,23 @@ impl SoloApp {
                         .stroke(Stroke::new(1.0_f32, BORDER))
                         .corner_radius(CornerRadius::same(6))
                         .min_size(Vec2::new(132.0, 30.0));
-                    if ui.add_enabled(streaming || can_send, btn).clicked() {
+                    let button_response = ui.add_enabled(streaming || can_send, btn);
+                    // Иконка «стоп»/«отправить» рисуется вектором поверх кнопки.
+                    let btn_rect = button_response.rect;
+                    let icon_size = 14.0;
+                    let icon_rect = Rect::from_min_size(
+                        egui::pos2(btn_rect.min.x + 10.0, btn_rect.center().y - icon_size / 2.0),
+                        Vec2::splat(icon_size),
+                    );
+                    let icon_color = if streaming || can_send { TEXT } else { MUTED };
+                    icons::draw(
+                        ui.painter(),
+                        if streaming { Icon::Stop } else { Icon::Send },
+                        icon_rect,
+                        icon_color,
+                        1.5,
+                    );
+                    if button_response.clicked() {
                         if streaming {
                             self.stop_stream();
                         } else {
@@ -1142,17 +1714,13 @@ impl SoloApp {
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button(RichText::new("⤓").size(12.0))
-                            .on_hover_text("В конец")
+                        if icons::toolbar_button(ui, Icon::ArrowBottom, 22.0, TEXT, "В конец")
                             .clicked()
                         {
                             self.pending_scroll = Some(ScrollTarget::Bottom);
                             self.stick_bottom = true;
                         }
-                        if ui
-                            .button(RichText::new("▼").size(12.0))
-                            .on_hover_text("Следующее сообщение")
+                        if icons::toolbar_button(ui, Icon::ArrowDown, 22.0, TEXT, "Следующее сообщение")
                             .clicked()
                         {
                             let total = self.chat.as_ref().map(|c| c.messages.len()).unwrap_or(0);
@@ -1161,37 +1729,47 @@ impl SoloApp {
                                 self.pending_scroll = Some(ScrollTarget::Message(self.msg_focus));
                             }
                         }
-                        if ui
-                            .button(RichText::new("▲").size(12.0))
-                            .on_hover_text("Предыдущее сообщение")
-                            .clicked()
+                        if icons::toolbar_button(
+                            ui,
+                            Icon::ArrowUp,
+                            22.0,
+                            TEXT,
+                            "Предыдущее сообщение",
+                        )
+                        .clicked()
                         {
                             self.msg_focus = self.msg_focus.saturating_sub(1);
                             self.pending_scroll = Some(ScrollTarget::Message(self.msg_focus));
                         }
-                        if ui
-                            .button(RichText::new("⤒").size(12.0))
-                            .on_hover_text("В начало")
-                            .clicked()
-                        {
+                        if icons::toolbar_button(ui, Icon::ArrowTop, 22.0, TEXT, "В начало").clicked() {
                             self.pending_scroll = Some(ScrollTarget::Top);
                         }
-                        if ui
-                            .button(if self.stick_bottom {
-                                RichText::new("⇣ автоскролл").size(11.0).color(ACCENT)
-                            } else {
-                                RichText::new("⇣ скролл откреплён").size(11.0).color(YELLOW)
-                            })
-                            .on_hover_text("Щёлкните, чтобы вернуться к автоскроллу")
-                            .clicked()
-                        {
+                        let (scroll_color, scroll_label) = if self.stick_bottom {
+                            (ACCENT, "автоскролл")
+                        } else {
+                            (YELLOW, "откреплён")
+                        };
+                        let scroll_resp = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(scroll_label).size(11.0).color(scroll_color),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::new(1.0_f32, BORDER)),
+                            )
+                            .on_hover_text("Щёлкните, чтобы вернуться к автоскроллу");
+                        if scroll_resp.clicked() {
                             self.stick_bottom = true;
                             self.pending_scroll = Some(ScrollTarget::Bottom);
                         }
-                        if ui
-                            .button(RichText::new("⧉").size(12.0))
-                            .on_hover_text("Копировать весь диалог")
-                            .clicked()
+                        if icons::toolbar_button(
+                            ui,
+                            Icon::Copy,
+                            22.0,
+                            TEXT,
+                            "Копировать весь диалог",
+                        )
+                        .clicked()
                         {
                             self.copy_chat_markdown(ctx);
                         }
@@ -1481,30 +2059,26 @@ fn message_card(
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("✕")
-                        .on_hover_text("Удалить сообщение")
+                    if icons::toolbar_button(ui, Icon::Close, 20.0, MUTED, "Удалить сообщение")
                         .clicked()
                     {
                         actions.push(MessageAction::Remove(idx));
                     }
-                    if ui
-                        .small_button("↺")
-                        .on_hover_text("Вернуть текст в промпт и перегенерировать")
-                        .clicked()
+                    if icons::toolbar_button(
+                        ui,
+                        Icon::Refresh,
+                        20.0,
+                        MUTED,
+                        "Вернуть текст в промпт и перегенерировать",
+                    )
+                    .clicked()
                     {
                         actions.push(MessageAction::Retry(idx));
                     }
-                    if ui
-                        .small_button("⤴")
-                        .on_hover_text("В промпт")
-                        .clicked()
-                    {
+                    if icons::toolbar_button(ui, Icon::ToPrompt, 20.0, MUTED, "В промпт").clicked() {
                         actions.push(MessageAction::ToPrompt(message.content.clone()));
                     }
-                    if ui
-                        .small_button("⧉")
-                        .on_hover_text("Копировать сообщение")
+                    if icons::toolbar_button(ui, Icon::Copy, 20.0, MUTED, "Копировать сообщение")
                         .clicked()
                     {
                         actions.push(MessageAction::Copy(message.content.clone()));
@@ -1564,10 +2138,10 @@ fn code_block(ui: &mut egui::Ui, lang: &str, code: &str, actions: &mut Vec<Messa
                         .color(MUTED),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("⤴").on_hover_text("В промпт").clicked() {
+                    if icons::toolbar_button(ui, Icon::ToPrompt, 20.0, MUTED, "В промпт").clicked() {
                         actions.push(MessageAction::ToPrompt(code.to_string()));
                     }
-                    if ui.small_button("⧉").on_hover_text("Копировать").clicked() {
+                    if icons::toolbar_button(ui, Icon::Copy, 20.0, MUTED, "Копировать").clicked() {
                         actions.push(MessageAction::Copy(code.to_string()));
                     }
                 });
@@ -1653,7 +2227,7 @@ fn empty_chat_placeholder(ui: &mut egui::Ui) {
         ui.add_space(14.0);
         ui.label(
             RichText::new(
-                "Enter — отправить · Shift+Enter — новая строка · ⚙ — модель и профили агентов",
+                "Enter — отправить · Shift+Enter — новая строка · иконка шестерёнки — модель и профили агентов",
             )
             .size(11.0)
             .color(MUTED),
@@ -1688,6 +2262,54 @@ pub fn truncate(text: &str, max: usize) -> String {
     } else {
         let cut: String = text.chars().take(max.saturating_sub(1)).collect();
         format!("{cut}…")
+    }
+}
+
+/// Убирает служебный блок вызова инструмента из текста ответа.
+fn strip_tool_block(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut skip = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```tool") {
+            skip = true;
+            continue;
+        }
+        if skip {
+            if trimmed.starts_with("```") || trimmed == "```" {
+                skip = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("TOOL:") {
+            continue;
+        }
+        out.push_str(line);
+    }
+    out.trim_end().to_string()
+}
+
+/// Компактное представление аргументов инструмента для строки в чате.
+fn compact_args(args: &serde_json::Value) -> String {
+    let rendered = match args {
+        serde_json::Value::Object(map) if !map.is_empty() => map
+            .iter()
+            .map(|(key, value)| {
+                let value = match value {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                format!("{key}={}", truncate(&value, 40))
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        serde_json::Value::Object(_) => String::new(),
+        other => truncate(&other.to_string(), 60),
+    };
+    if rendered.is_empty() {
+        String::new()
+    } else {
+        format!("({rendered})")
     }
 }
 
@@ -1759,6 +2381,7 @@ impl eframe::App for SoloApp {
         }
 
         self.poll_stream(ctx);
+        self.poll_tool_results(ctx);
 
         if self.stream.is_some() || matches!(self.status.phase, Phase::Starting | Phase::Stopping) {
             ctx.request_repaint_after(Duration::from_millis(60));
@@ -1798,5 +2421,321 @@ impl eframe::App for SoloApp {
         if let Err(err) = self.config.save(&self.paths) {
             eprintln!("Solo: не удалось сохранить config.toml: {err}");
         }
+    }
+}
+
+    /// Читает файл как вложение с ограничениями по размеру.
+///
+/// Возвращает `Err` с понятным текстом, если файл не читается; бинарные файлы
+/// не считаются ошибкой — они помечаются и уходят модели как метаданные.
+fn read_attachment(path: &std::path::Path) -> Result<Attachment, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    if meta.is_dir() {
+        return Err(format!("{} — это папка", path.display()));
+    }
+    let size = meta.len();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("файл")
+        .to_string();
+
+    let limit = size.min(ATTACH_MAX_BYTES);
+    let bytes = std::fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    let slice = &bytes[..limit.min(bytes.len() as u64) as usize];
+    let truncated = (bytes.len() as u64) > limit;
+
+    // Признак бинарника: нулевой байт в начале файла.
+    let binary = slice.iter().take(8000).any(|b| *b == 0);
+    let content = if binary {
+        String::new()
+    } else {
+        let text = String::from_utf8_lossy(slice).to_string();
+        // Обрезку по байтам чиним до границы символа.
+        if truncated {
+            text.trim_end().to_string()
+        } else {
+            text
+        }
+    };
+
+    Ok(Attachment {
+        path: path.to_path_buf(),
+        name,
+        content,
+        size,
+        truncated,
+        binary,
+    })
+}
+
+/// Сколько всего байт занимают текущие вложения.
+fn attachments_total(list: &[Attachment]) -> u64 {
+    list.iter().map(|a| a.size).sum()
+}
+
+/// Собирает блок вложений для запроса к модели.
+fn render_attachments(attachments: &[Attachment]) -> String {
+    if attachments.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\n\n--- Файлы, приложенные пользователем ---\n");
+    for item in attachments {
+        out.push_str(&format!(
+            "\n### Файл: {}\n",
+            item.path.display()
+        ));
+        if item.binary {
+            out.push_str(&format!(
+                "(бинарный файл, {} — содержимое не передаётся)\n",
+                models::human_size(item.size)
+            ));
+            continue;
+        }
+        if item.truncated {
+            out.push_str(&format!(
+                "(файл обрезан до {}, полный размер {})\n",
+                models::human_size(ATTACH_MAX_BYTES),
+                models::human_size(item.size)
+            ));
+        }
+        out.push_str("```\n");
+        out.push_str(item.content.trim_end());
+        out.push_str("\n```\n");
+    }
+    out
+}
+
+/// Выпадающий список моделей под кнопкой в топбаре.
+fn model_picker_popup(app: &mut SoloApp, ui: &mut egui::Ui) {
+    if !app.model_picker_open {
+        return;
+    }
+    let mut chosen: Option<String> = None;
+    let mut close = false;
+
+    let anchor = ui.min_rect().left_top() + egui::vec2(0.0, 4.0);
+    let area = egui::Area::new(egui::Id::new("model_picker"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(anchor)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(PANEL_2)
+                .corner_radius(CornerRadius::same(8))
+                .stroke(Stroke::new(1.0_f32, BORDER))
+                .inner_margin(Margin::symmetric(8, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(380.0);
+                    ui.set_max_width(560.0);
+                    ui.label(
+                        RichText::new("Модель для чата")
+                            .size(11.5)
+                            .strong()
+                            .color(ACCENT),
+                    );
+                    ui.add_space(4.0);
+
+                    if app.models.is_empty() {
+                        ui.label(
+                            RichText::new(format!(
+                                "В {} нет .gguf файлов",
+                                app.paths.models_dir().display()
+                            ))
+                            .size(11.0)
+                            .color(MUTED),
+                        );
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("model_picker_scroll")
+                            .max_height(320.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for entry in &app.models {
+                                    let active = app.config.model == entry.name;
+                                    let label = format!(
+                                        "{}  ·  {}{}",
+                                        entry.label(),
+                                        models::human_size(entry.size),
+                                        if entry.complete { "" } else { "  (неполная)" }
+                                    );
+                                    let text = RichText::new(label)
+                                        .size(12.0)
+                                        .color(if active { ACCENT } else { TEXT });
+                                    if ui
+                                        .add_enabled(
+                                            entry.complete,
+                                            egui::SelectableLabel::new(active, text),
+                                        )
+                                        .on_hover_text(entry.name.as_str())
+                                        .clicked()
+                                    {
+                                        chosen = Some(entry.name.clone());
+                                        close = true;
+                                    }
+                                }
+                            });
+                    }
+
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if crate::icons::toolbar_button(
+                            ui,
+                            crate::icons::Icon::Refresh,
+                            18.0,
+                            MUTED,
+                            "Перечитать папку моделей",
+                        )
+                        .clicked()
+                        {
+                            app.refresh_models();
+                        }
+                        ui.label(
+                            RichText::new(format!("{} шт.", app.models.len()))
+                                .size(10.0)
+                                .color(MUTED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button(RichText::new("Все настройки").size(10.5))
+                                .clicked()
+                            {
+                                app.settings.open = true;
+                                app.settings.tab = crate::ui_settings::SettingsTab::Model;
+                                close = true;
+                            }
+                        });
+                    });
+                });
+        });
+
+    // Клик мимо панели (и не по самой кнопке) закрывает её.
+    let rect = area.response.rect;
+    if !close {
+        if let Some(pos) = ui.ctx().pointer_interact_pos() {
+            if ui.ctx().input(|i| i.pointer.any_click()) && !rect.contains(pos) {
+                close = true;
+            }
+        }
+    }
+    if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        close = true;
+    }
+
+    if let Some(name) = chosen {
+        app.switch_model(&name);
+    }
+    if close {
+        app.model_picker_open = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_file(name: &str, body: &[u8]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join("solo_ui_tests");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(name);
+        let _ = std::fs::write(&path, body);
+        path
+    }
+
+    #[test]
+    fn reads_text_attachment() {
+        let path = temp_file("note.txt", "привет, файл".as_bytes());
+        let item = read_attachment(&path).expect("текст читается");
+        assert!(!item.binary);
+        assert!(!item.truncated);
+        assert_eq!(item.content, "привет, файл");
+        assert_eq!(item.size, "привет, файл".len() as u64);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn detects_binary_and_keeps_content_empty() {
+        let path = temp_file("blob.bin", &[0u8, 1, 2, 3, 0, 255]);
+        let item = read_attachment(&path).expect("бинарь не ошибка");
+        assert!(item.binary);
+        assert!(item.content.is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rejects_directory() {
+        let dir = std::env::temp_dir();
+        let err = read_attachment(&dir).expect_err("папка не файл");
+        assert!(err.contains("папка"));
+    }
+
+    #[test]
+    fn rejects_missing_file() {
+        let path = std::env::temp_dir().join("solo_definitely_missing_xyz.txt");
+        assert!(read_attachment(&path).is_err());
+    }
+
+    #[test]
+    fn truncates_large_file() {
+        // Три лимита по 512 КБ — проверяем обрезку без гигантской памяти.
+        let big = vec![b'a'; (ATTACH_MAX_BYTES + 1024) as usize];
+        let path = temp_file("big.txt", &big);
+        let item = read_attachment(&path).expect("большой файл читается");
+        assert!(item.truncated);
+        assert!(item.content.len() as u64 <= ATTACH_MAX_BYTES);
+        assert!(item.size > ATTACH_MAX_BYTES);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn renders_attachments_with_paths_and_fences() {
+        let path = temp_file("code.rs", b"fn main() {}");
+        let item = read_attachment(&path).expect("файл читается");
+        let rendered = render_attachments(&[item]);
+        assert!(rendered.contains("code.rs"));
+        assert!(rendered.contains("fn main() {}"));
+        assert!(rendered.contains("```"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn renders_binary_as_metadata_only() {
+        let path = temp_file("img.png", &[0u8, 10, 20, 0]);
+        let item = read_attachment(&path).expect("бинарь");
+        let rendered = render_attachments(&[item]);
+        assert!(rendered.contains("бинарный файл"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn empty_attachments_render_nothing() {
+        assert!(render_attachments(&[]).is_empty());
+        assert_eq!(attachments_total(&[]), 0);
+    }
+
+    #[test]
+    fn chip_label_marks_states() {
+        let plain = Attachment {
+            path: std::path::PathBuf::from("a.txt"),
+            name: "a.txt".into(),
+            content: "x".into(),
+            size: 1,
+            truncated: false,
+            binary: false,
+        };
+        assert_eq!(plain.chip_label(), "a.txt");
+
+        let truncated = Attachment {
+            truncated: true,
+            ..plain.clone()
+        };
+        assert!(truncated.chip_label().ends_with('…'));
+
+        let binary = Attachment {
+            binary: true,
+            ..plain
+        };
+        assert!(binary.chip_label().contains("бинарь"));
     }
 }

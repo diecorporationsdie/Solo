@@ -204,9 +204,38 @@ impl Paths {
         Self { root: exe_dir }
     }
 
-    /// Папка `llama/`: сначала рядом с exe, затем вверх по дереву (dev-сборка).
-    pub fn llama_dir(&self) -> PathBuf {
+    /// Корень `llama/`, где лежат подпапки `cpu/` и `gpu/`.
+    pub fn llama_root_dir(&self) -> PathBuf {
         resolve_asset_dir(&self.root, "llama")
+    }
+
+    /// Папка конкретного движка: `llama/cpu` или `llama/gpu`.
+    pub fn llama_dir_for(&self, backend: crate::config::Backend) -> PathBuf {
+        self.llama_root_dir().join(backend.folder())
+    }
+
+    /// Папка с бинарниками движка для активного бэкенда.
+    ///
+    /// Если подпапок `cpu/`/`gpu/` нет, а бинарники лежат прямо в `llama/`
+    /// (старая раскладка), используется она — совместимость сохраняется.
+    ///
+    /// Важно: пустая подпапка (её создаёт `ensure()`) не перекрывает плоскую
+    /// раскладку — решает наличие бинарника, а не факт существования каталога.
+    pub fn llama_dir_resolved(&self, backend: crate::config::Backend) -> PathBuf {
+        let sub = self.llama_dir_for(backend);
+        if find_server_in(&sub).is_some() {
+            return sub;
+        }
+        let root = self.llama_root_dir();
+        if find_server_in(&root).is_some() {
+            return root;
+        }
+        sub
+    }
+
+    /// Папка `tools/` с инструментами модели.
+    pub fn tools_dir(&self) -> PathBuf {
+        resolve_asset_dir(&self.root, "tools")
     }
 
     /// Папка `models/`: сначала рядом с exe, затем вверх по дереву (dev-сборка).
@@ -251,51 +280,97 @@ impl Paths {
         self.chats_dir().join(format!("{id}.json"))
     }
 
-    /// Создаёт всю структуру папок `./data/`.
+    /// Создаёт всю структуру папок `./data/` и встроенные инструменты в `./tools/`.
     pub fn ensure(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(self.chats_dir())?;
         std::fs::create_dir_all(self.logs_dir())?;
+        // models/ создаётся сама: без неё пользователю некуда положить .gguf,
+        // а «положил exe рядом — и всё работает» — главное обещание Solo.
+        std::fs::create_dir_all(self.models_dir())?;
+        // llama/ тоже подскажем: пустые cpu/ и gpu/ нагляднее, чем отсутствие папки.
+        let llama_root = self.llama_root_dir();
+        if !llama_root.is_dir() {
+            let _ = std::fs::create_dir_all(llama_root.join("cpu"));
+            let _ = std::fs::create_dir_all(llama_root.join("gpu"));
+        }
+        let tools_dir = self.tools_dir();
+        std::fs::create_dir_all(&tools_dir)?;
+        // Спецификации инструментов создаются один раз и дальше живут на диске.
+        let _ = crate::tools::ensure_builtin_specs(&tools_dir);
         Ok(())
     }
 
-    /// Ищет `llama-server` в `./llama/`.
+    /// Ищет `llama-server` для указанного бэкенда.
+    pub fn llama_server_for(&self, backend: crate::config::Backend) -> Option<PathBuf> {
+        let dir = self.llama_dir_resolved(backend);
+        find_server_in(&dir)
+    }
+
+    /// Бэкенд, для которого реально найден бинарник (для авто-выбора при старте).
+    pub fn available_backend(&self) -> Option<crate::config::Backend> {
+        use crate::config::Backend;
+        [Backend::Gpu, Backend::Cpu]
+            .into_iter()
+            .find(|backend| self.llama_server_for(*backend).is_some())
+    }
+
+    /// Ищет `llama-server` в корне `./llama/` (совместимость и диагностика).
     pub fn llama_server(&self) -> Option<PathBuf> {
-        let dir = self.llama_dir();
-        let names: [&str; 4] = if cfg!(windows) {
-            [
-                "llama-server.exe",
-                "llama-server",
-                "server.exe",
-                "llama_server.exe",
-            ]
-        } else {
-            [
-                "llama-server",
-                "llama-server.exe",
-                "server",
-                "llama_server",
-            ]
-        };
-        for name in names {
-            let path = dir.join(name);
-            if path.is_file() {
-                return Some(path);
-            }
+        find_server_in(&self.llama_root_dir())
+    }
+}
+
+/// Ищет исполняемый файл `llama-server` в указанной папке.
+pub fn find_server_in(dir: &Path) -> Option<PathBuf> {
+    let names: [&str; 4] = if cfg!(windows) {
+        [
+            "llama-server.exe",
+            "llama-server",
+            "server.exe",
+            "llama_server.exe",
+        ]
+    } else {
+        [
+            "llama-server",
+            "llama-server.exe",
+            "server",
+            "llama_server",
+        ]
+    };
+    for name in names {
+        let path = dir.join(name);
+        if path.is_file() {
+            return Some(path);
         }
-        // На всякий случай — рекурсивный поиск на один уровень.
-        let entries = std::fs::read_dir(&dir).ok()?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name.to_ascii_lowercase().starts_with("llama-server") {
-                        return Some(path);
-                    }
+    }
+    // На всякий случай — поиск по префиксу в самой папке.
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && is_executable_candidate(&path) {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.to_ascii_lowercase().starts_with("llama-server") {
+                    return Some(path);
                 }
             }
         }
-        None
     }
+    None
+}
+
+/// Отсекает библиотеки и служебные файлы при поиске бинарника.
+fn is_executable_candidate(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".dll") || lower.ends_with(".so") || lower.ends_with(".dylib") {
+        return false;
+    }
+    if lower.ends_with(".txt") || lower.ends_with(".md") || lower.ends_with(".json") {
+        return false;
+    }
+    true
 }
 
 /// Ищет папку с тяжёлыми ассетами.
