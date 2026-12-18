@@ -179,6 +179,18 @@ pub struct AppConfig {
     /// Озвучивать ответы агента.
     #[serde(default)]
     pub voice_output: bool,
+    /// Выбранная STT-модель (имя файла). Пусто — первая найденная.
+    #[serde(default)]
+    pub voice_stt_model: String,
+    /// Выбранная TTS-модель (имя файла). Пусто — первая найденная.
+    #[serde(default)]
+    pub voice_tts_model: String,
+    /// Голос озвучки: пусто — системный по умолчанию.
+    #[serde(default)]
+    pub voice_tts_voice: String,
+    /// Язык распознавания речи: `ru`, `en`, `auto`. Пусто — русский.
+    #[serde(default)]
+    pub voice_stt_language: String,
     /// Субагенты, подключённые к текущему чату (id).
     #[serde(default)]
     pub chat_subagents: Vec<String>,
@@ -271,6 +283,10 @@ impl Default for AppConfig {
             compress_keep_last: default_keep_last(),
             voice_enabled: false,
             voice_output: false,
+            voice_stt_model: String::new(),
+            voice_tts_model: String::new(),
+            voice_tts_voice: String::new(),
+            voice_stt_language: String::new(),
             chat_subagents: Vec::new(),
             ctx_size: default_ctx(),
             temperature: default_temperature(),

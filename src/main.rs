@@ -2,6 +2,7 @@
 //!
 //! Один бинарник: без аргументов открывает GUI, с аргументами работает как CLI.
 
+mod audio;
 mod client;
 mod cli;
 mod config;
@@ -13,6 +14,7 @@ mod hardware;
 mod icons;
 mod llama_runner;
 mod models;
+mod onnx;
 mod runtime;
 mod sessions;
 mod storage;

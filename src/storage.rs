@@ -315,7 +315,7 @@ impl Paths {
         // 2. Модели и движок.
         std::fs::create_dir_all(self.models_dir())?;
         let voice_root = self.voice_models_root();
-        std::fs::create_dir_all(voice_root.join("voice_to_image"))?;
+        std::fs::create_dir_all(voice_root.join("voice_to_text"))?;
         std::fs::create_dir_all(voice_root.join("speach"))?;
         let llama_root = self.llama_root_dir();
         std::fs::create_dir_all(llama_root.join("cpu"))?;
@@ -458,7 +458,7 @@ fn write_readme_hints(paths: &Paths) {
              Переключение режима: Solo → Настройки → Движок.\n",
         ),
         (
-            paths.voice_models_root().join("voice_to_image"),
+            paths.voice_models_root().join("voice_to_text"),
             "# Распознавание речи (STT)\n\n\
              Положите сюда `.onnx`-модель распознавания речи.\n\n\
              Для работы нужен рантайм: `tools/stt.py` + Python либо `whisper-cli`.\n",
@@ -733,7 +733,7 @@ mod fs_tests {
             paths.voice_dir(),
             paths.out_dir(),
             paths.models_dir(),
-            paths.voice_models_root().join("voice_to_image"),
+            paths.voice_models_root().join("voice_to_text"),
             paths.voice_models_root().join("speach"),
             paths.llama_root_dir().join("cpu"),
             paths.llama_root_dir().join("gpu"),

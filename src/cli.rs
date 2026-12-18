@@ -358,6 +358,11 @@ fn print_models(paths: &Paths, config: &AppConfig) {
             check.path.display()
         );
     }
+    // ONNX-рантайм для голоса: лежит рядом, как llama/.
+    match crate::onnx::detect(paths) {
+        Some(rt) => println!("ONNX-рантайм: {}", rt.describe()),
+        None => println!("ONNX-рантайм: НЕ НАЙДЕН. {}", crate::onnx::install_hint()),
+    }
     println!();
 
     // Показываем оба бэкенда: какой настроен и какие вообще доступны.

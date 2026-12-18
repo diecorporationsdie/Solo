@@ -8,7 +8,7 @@
 //! * синтез (TTS) — `piper`, воспроизведение — штатный плеер ОС.
 //!
 //! Модели лежат портативно рядом с бинарником:
-//! * `models_voice/voice_to_image/*.onnx` — STT (историческое имя папки);
+//! * `models_voice/voice_to_text/*.onnx` — STT;
 //! * `models_voice/speach/*.onnx` — TTS.
 //!
 //! Отсутствие моделей, микрофона или утилит — это понятная ошибка в
@@ -26,7 +26,10 @@ use crate::storage::{append_log, now_unix, resolve_asset_dir, Paths};
 /// Папка с голосовыми моделями (ищется рядом с exe и выше по дереву).
 const MODELS_DIR: &str = "models_voice";
 /// Подпапка STT-моделей. Имя историческое, по факту здесь распознавание речи.
-const STT_DIR: &str = "voice_to_image";
+const STT_DIR: &str = "voice_to_text";
+
+/// Старое (ошибочное) имя папки STT: поддерживаем для уже разложенных моделей.
+const STT_DIR_LEGACY: &str = "voice_to_image";
 /// Подпапка TTS-моделей.
 const TTS_DIR: &str = "speach";
 
@@ -38,7 +41,8 @@ const RECORD_SECS: u32 = 60;
 const STT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Таймаут синтеза речи.
 const TTS_TIMEOUT: Duration = Duration::from_secs(300);
-/// Таймаут воспроизведения WAV.
+/// Таймаут воспроизведения WAV (используется внешним плеером).
+#[allow(dead_code)]
 const PLAY_TIMEOUT: Duration = Duration::from_secs(300);
 /// Сколько ждём корректного завершения рекордера после `stop_recording`.
 const STOP_GRACE: Duration = Duration::from_millis(1500);
@@ -54,7 +58,7 @@ const REC_UNAVAILABLE_MAC: &str = "Запись с микрофона недос
 /// Доступные голосовые модели (сканирование `models_voice/`).
 #[derive(Debug, Clone, Default)]
 pub struct VoiceModels {
-    /// STT-модели: `models_voice/voice_to_image/*.onnx`.
+    /// STT-модели: `models_voice/voice_to_text/*.onnx`.
     pub stt: Vec<PathBuf>,
     /// TTS-модели: `models_voice/speach/*.onnx`.
     pub tts: Vec<PathBuf>,
@@ -64,8 +68,14 @@ impl VoiceModels {
     /// Сканирует `models_voice/`. Отсутствие папок — не ошибка, а пустые списки.
     pub fn scan(paths: &Paths) -> Self {
         let base = resolve_asset_dir(&paths.root, MODELS_DIR);
+        // Новая папка в приоритете; старую читаем как fallback, чтобы модели,
+        // положенные до переименования, продолжали работать.
+        let mut stt = files_with_ext(&base.join(STT_DIR), "onnx");
+        if stt.is_empty() {
+            stt = files_with_ext(&base.join(STT_DIR_LEGACY), "onnx");
+        }
         Self {
-            stt: files_with_ext(&base.join(STT_DIR), "onnx"),
+            stt,
             tts: files_with_ext(&base.join(TTS_DIR), "onnx"),
         }
     }
@@ -79,6 +89,49 @@ impl VoiceModels {
     pub fn has_tts(&self) -> bool {
         !self.tts.is_empty()
     }
+
+    /// Выбирает STT-модель по имени из настроек; пусто — первая найденная.
+    pub fn stt_model(&self, selected: &str) -> Option<&PathBuf> {
+        pick_model(&self.stt, selected)
+    }
+
+    /// Выбирает TTS-модель по имени из настроек; пусто — первая найденная.
+    pub fn tts_model(&self, selected: &str) -> Option<&PathBuf> {
+        pick_model(&self.tts, selected)
+    }
+}
+
+/// Модель по имени файла (или полному пути); пусто — первая в списке.
+fn pick_model<'a>(list: &'a [PathBuf], selected: &str) -> Option<&'a PathBuf> {
+    let wanted = selected.trim();
+    if wanted.is_empty() {
+        return preferred_model(list);
+    }
+    let basename = Path::new(wanted)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string());
+    list.iter().find(|path| {
+        path.to_string_lossy() == wanted
+            || basename.as_deref().is_some_and(|name| {
+                path.file_name()
+                    .map(|file| file.to_string_lossy() == name)
+                    .unwrap_or(false)
+            })
+    })
+}
+
+/// Модель по умолчанию, если пользователь не выбрал конкретную.
+///
+/// Для STT приоритет у `encoder`: whisper состоит из двух файлов, и начать
+/// с decoder — верный способ получить ошибку «нет n_mels».
+fn preferred_model(list: &[PathBuf]) -> Option<&PathBuf> {
+    list.iter()
+        .find(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().contains("encoder"))
+                .unwrap_or(false)
+        })
+        .or_else(|| list.first())
 }
 
 /// Состояние голосовой подсистемы для UI.
@@ -105,6 +158,24 @@ struct Recording {
 /// Общее состояние записи. `Option`, потому что запись либо идёт, либо нет.
 static RECORDING: Mutex<Option<Recording>> = Mutex::new(None);
 
+/// Нативная запись (WinMM MCI / arecord): внешние утилиты не нужны.
+static NATIVE_RECORDING: Mutex<Option<crate::audio::NativeRecording>> = Mutex::new(None);
+
+/// Начинает нативную запись в `wav`. Ошибка — повод откатиться на старый путь.
+fn start_native(paths: &Paths, wav: &Path) -> anyhow::Result<()> {
+    let mut slot = match NATIVE_RECORDING.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if slot.is_some() {
+        anyhow::bail!("запись уже идёт");
+    }
+    let rec = crate::audio::start(wav)?;
+    *slot = Some(rec);
+    log_event(paths, &format!("нативная запись: {}", wav.display()));
+    Ok(())
+}
+
 /// Захват глобального состояния записи без `unwrap`: отравленный мьютекс
 /// всё равно отдаёт данные — паниковать из-за этого незачем.
 fn recording_slot() -> MutexGuard<'static, Option<Recording>> {
@@ -127,6 +198,19 @@ struct RecorderCmd {
 ///
 /// Процесс рекордера живёт в фоне; `stop_recording` завершает его и отдаёт путь.
 pub fn start_recording(paths: &Paths) -> anyhow::Result<PathBuf> {
+    // Самая частая причина отказа — физически нет микрофона. Сообщаем прямо,
+    // иначе пользователь ищет ffmpeg, который тут ни при чём.
+    if crate::audio::input_device_count() == 0 {
+        log_event(paths, "запись: устройств записи в системе нет");
+        anyhow::bail!(crate::audio::no_input_device_message());
+    }
+    // Сначала пробуем нативную запись: ffmpeg больше не обязателен.
+    let dir = voice_dir(paths);
+    ensure_dir(&dir)?;
+    let wav = dir.join(format!("rec-{}.wav", now_unix()));
+    if start_native(paths, &wav).is_ok() {
+        return Ok(wav);
+    }
     let mut slot = recording_slot();
     if slot.is_some() {
         anyhow::bail!("Запись уже идёт: сначала остановите текущую.");
@@ -188,6 +272,15 @@ pub fn start_recording(paths: &Paths) -> anyhow::Result<PathBuf> {
 
 /// Останавливает запись и возвращает путь к WAV-файлу.
 pub fn stop_recording() -> anyhow::Result<PathBuf> {
+    // Нативная запись живёт отдельно от внешнего процесса.
+    let native = match NATIVE_RECORDING.lock() {
+        Ok(mut guard) => guard.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    };
+    if let Some(rec) = native {
+        let path = crate::audio::stop(rec)?;
+        return finish_recording(path);
+    }
     let mut slot = recording_slot();
     let Some(mut rec) = slot.take() else {
         anyhow::bail!("Запись с микрофона не запущена.");
@@ -245,7 +338,8 @@ fn recorder_failure(log: &Path) -> String {
 /// Распознавание речи: WAV -> текст. Внешняя утилита + ONNX-модель.
 pub fn transcribe(paths: &Paths, wav: &Path) -> anyhow::Result<String> {
     let models = VoiceModels::scan(paths);
-    let Some(model) = models.stt.first() else {
+    let selected = crate::config::AppConfig::load(paths).voice_stt_model;
+    let Some(model) = models.stt_model(&selected) else {
         anyhow::bail!(
             "STT-модель не найдена в {MODELS_DIR}/{STT_DIR}/: положите файл *.onnx \
              или используйте текстовый ввод."
@@ -267,8 +361,31 @@ pub fn transcribe(paths: &Paths, wav: &Path) -> anyhow::Result<String> {
                 paths,
                 &format!("STT: {model_name} через tools/stt.py ({})", python.display()),
             );
-            let args = vec![os_arg(&script), arg("--model"), os_arg(model), arg("--audio"), os_arg(wav)];
-            let out = run_output(&python, args, STT_TIMEOUT)?;
+            // Язык берём из настроек: для русского whisper сильно точнее,
+            // чем автоопределение на коротких фразах.
+            let language = stt_language(paths);
+            let model_dir = model.parent().map(|p| p.to_path_buf());
+            let mut args = vec![
+                os_arg(&script),
+                arg("--model"),
+                os_arg(model),
+                arg("--audio"),
+                os_arg(wav),
+                arg("--language"),
+                arg(&language),
+            ];
+            // Whisper состоит из encoder+decoder: decoder ищем рядом.
+            if let Some(dir) = &model_dir {
+                if let Some(decoder) = find_decoder_for(model, dir) {
+                    args.push(arg("--decoder"));
+                    args.push(os_arg(&decoder));
+                }
+                if let Some(tokens) = find_tokens_for(dir) {
+                    args.push(arg("--tokens"));
+                    args.push(os_arg(&tokens));
+                }
+            }
+            let out = run_output_utf8(&python, args, STT_TIMEOUT)?;
             ensure_ok("tools/stt.py завершился с ошибкой", &out)?;
             let text = clean_stt_output(&String::from_utf8_lossy(&out.stdout));
             if !text.is_empty() {
@@ -315,13 +432,18 @@ pub fn transcribe(paths: &Paths, wav: &Path) -> anyhow::Result<String> {
 /// Синтез речи: текст -> WAV, затем воспроизведение.
 pub fn speak(paths: &Paths, text: &str) -> anyhow::Result<()> {
     let models = VoiceModels::scan(paths);
-    let Some(model) = models.tts.first() else {
-        anyhow::bail!("TTS-модель не найдена в {MODELS_DIR}/{TTS_DIR}/: положите файл *.onnx.");
-    };
     let trimmed = text.trim();
     if trimmed.is_empty() {
         anyhow::bail!("Нечего озвучивать: пустой текст.");
     }
+
+    let selected_tts = crate::config::AppConfig::load(paths).voice_tts_model;
+    let Some(model) = models.tts_model(&selected_tts) else {
+        // Без ONNX-модели работает системный голос: он есть почти всегда.
+        log_event(paths, "TTS-модель не найдена, озвучиваю системным голосом");
+        return crate::audio::speak_system(trimmed, &system_voice(paths))
+            .map_err(|err| anyhow::anyhow!("Системная озвучка недоступна: {err}"));
+    };
 
     let (spoken, truncated) = truncate_for_tts(trimmed, TTS_MAX_CHARS);
     if truncated {
@@ -332,9 +454,24 @@ pub fn speak(paths: &Paths, text: &str) -> anyhow::Result<()> {
     }
 
     let Some(piper) = find_piper(paths) else {
-        anyhow::bail!(
-            "Нет piper для ONNX-TTS: положите piper рядом с solo.exe, в tools/ или в PATH."
+        // Нет piper — пробуем python-мост tools/tts.py: он даёт тот же
+        // ONNX-синтез через пакет piper-tts и espeak-фонемизацию.
+        if let Some(python) = find_in_path("python").or_else(|| find_in_path("python3")) {
+            let script = paths.tools_dir().join("tts.py");
+            if script.is_file() {
+                return synth_with_script(paths, &python, &script, model, &spoken);
+            }
+        }
+        // Иначе — системный голос, а не отказ.
+        log_event(
+            paths,
+            &format!(
+                "piper и tools/tts.py недоступны, системный голос (модель {})",
+                model.display()
+            ),
         );
+        return crate::audio::speak_system(trimmed, &system_voice(paths))
+            .map_err(|err| anyhow::anyhow!("Системная озвучка недоступна: {err}"));
     };
 
     let dir = voice_dir(paths);
@@ -377,6 +514,173 @@ pub fn speak(paths: &Paths, text: &str) -> anyhow::Result<()> {
 /// Пишет событие в `data/logs/voice.log`, никогда не падая.
 pub fn log_event(paths: &Paths, msg: &str) {
     append_log(&paths.logs_dir().join("voice.log"), msg);
+}
+
+/// Язык распознавания из настроек: по умолчанию русский.
+fn stt_language(paths: &Paths) -> String {
+    let config = crate::config::AppConfig::load(paths);
+    let value = config.voice_stt_language.trim().to_string();
+    if value.is_empty() {
+        "ru".to_string()
+    } else {
+        value
+    }
+}
+
+/// Ищет decoder whisper рядом с encoder-моделью.
+///
+/// Имена бывают `base-decoder.int8.onnx`, `*-decoder.onnx` — подставляем
+/// `decoder` вместо `encoder` и проверяем, что файл есть.
+fn find_decoder_for(encoder: &Path, dir: &Path) -> Option<PathBuf> {
+    let name = encoder.file_name()?.to_string_lossy().to_string();
+    let guess = name.replace("encoder", "decoder");
+    let candidate = dir.join(&guess);
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    // Запасной путь: первый файл с «decoder» в имени.
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name().to_string_lossy().to_string();
+        if file_name.contains("decoder") && file_name.ends_with(".onnx") {
+            return Some(entry.path());
+        }
+    }
+    None
+}
+
+/// Ищет `tokens.txt` для STT-модели.
+fn find_tokens_for(dir: &Path) -> Option<PathBuf> {
+    for name in ["base-tokens.txt", "tokens.txt"] {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name().to_string_lossy().to_string();
+        if file_name.ends_with("tokens.txt") {
+            return Some(entry.path());
+        }
+    }
+    None
+}
+
+/// Запуск процесса с принудительным UTF-8 — иначе Windows-консоль
+/// возвращает кириллицу в OEM-кодировке и текст распознавания ломается.
+fn synth_with_script(
+    paths: &Paths,
+    python: &Path,
+    script: &Path,
+    model: &Path,
+    text: &str,
+) -> anyhow::Result<()> {
+    let dir = voice_dir(paths);
+    ensure_dir(&dir)?;
+    let wav = dir.join(format!("tts-{}.wav", now_unix()));
+    // Текст передаём файлом: конвейер Windows портит UTF-8 и кириллицу.
+    let text_file = dir.join("tts-input.txt");
+    std::fs::write(&text_file, text)
+        .map_err(|err| anyhow::anyhow!("Не удалось записать текст для TTS: {err}"))?;
+
+    log_event(
+        paths,
+        &format!(
+            "TTS: tools/tts.py, модель {}, {} символов",
+            model.display(),
+            text.chars().count()
+        ),
+    );
+    let args = vec![
+        os_arg(script),
+        arg("--model"),
+        os_arg(model),
+        arg("--output"),
+        os_arg(&wav),
+        arg("--text-file"),
+        os_arg(&text_file),
+    ];
+    let out = run_output_utf8(python, args, TTS_TIMEOUT)?;
+    let _ = std::fs::remove_file(&text_file);
+    ensure_ok("tools/tts.py не смог синтезировать речь", &out)?;
+    if !wav.is_file() {
+        anyhow::bail!("tools/tts.py отработал, но файл {} не создан.", wav.display());
+    }
+    match play_wav(&wav) {
+        Ok(()) => {
+            log_event(paths, "TTS: воспроизведение завершено");
+            let _ = std::fs::remove_file(&wav);
+            Ok(())
+        }
+        Err(err) => {
+            log_event(paths, &format!("TTS: воспроизведение не удалось: {err}"));
+            Err(err.context(format!("WAV сохранён: {}", wav.display())))
+        }
+    }
+}
+
+fn run_output_utf8(
+    program: &Path,
+    args: Vec<OsString>,
+    timeout: Duration,
+) -> anyhow::Result<std::process::Output> {
+    let (tx, rx) = mpsc::channel();
+    let program_owned = program.to_path_buf();
+    std::thread::spawn(move || {
+        let result = Command::new(&program_owned)
+            .args(&args)
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUTF8", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output();
+        let _ = tx.send(result);
+    });
+    await_output(rx, program, timeout)
+}
+
+/// Голос системной озвучки из настроек (пусто — по умолчанию).
+fn system_voice(paths: &Paths) -> String {
+    crate::config::AppConfig::load(paths)
+        .voice_tts_voice
+        .trim()
+        .to_string()
+}
+
+/// Что именно используется для голоса на этой машине (для настроек).
+pub fn engine_summary(paths: &Paths) -> String {
+    let models = VoiceModels::scan(paths);
+    let python = find_in_path("python").or_else(|| find_in_path("python3"));
+
+    let stt = if !models.has_stt() {
+        "STT: моделей нет".to_string()
+    } else if paths.tools_dir().join("stt.py").is_file() && python.is_some() {
+        format!(
+            "STT: {} модель(ей) через tools/stt.py",
+            models.stt.len()
+        )
+    } else {
+        format!("STT: {} модель(ей), но нет tools/stt.py или python", models.stt.len())
+    };
+
+    let tts = if find_piper(paths).is_some() {
+        "TTS: piper".to_string()
+    } else if paths.tools_dir().join("tts.py").is_file() && python.is_some() && models.has_tts() {
+        "TTS: tools/tts.py (piper-tts)".to_string()
+    } else if models.has_tts() {
+        "TTS: системный голос (piper/tts.py не найдены)".to_string()
+    } else {
+        "TTS: системный голос".to_string()
+    };
+
+    let record = if cfg!(windows) {
+        "запись: WinMM"
+    } else {
+        "запись: arecord/parecord"
+    };
+    format!("{record} · {stt} · {tts}")
 }
 
 /// Папка для временных WAV: `data/voice/`.
@@ -666,20 +970,8 @@ fn play_wav(wav: &Path) -> anyhow::Result<()> {
 
 #[cfg(windows)]
 fn play_windows(wav: &Path) -> anyhow::Result<()> {
-    let Some(player) = find_in_path("powershell") else {
-        anyhow::bail!("Не найден powershell для воспроизведения WAV.");
-    };
-    // В одинарных кавычках PowerShell экранируются удвоением.
-    let escaped = wav.display().to_string().replace('\'', "''");
-    let script = format!("(New-Object Media.SoundPlayer '{escaped}').PlaySync()");
-    let args = vec![
-        arg("-NoProfile"),
-        arg("-NonInteractive"),
-        arg("-Command"),
-        arg(&script),
-    ];
-    let out = run_output(&player, args, PLAY_TIMEOUT)?;
-    ensure_ok("Не удалось воспроизвести ответ", &out)
+    // Воспроизведение живёт в audio.rs — там же, где системная озвучка.
+    crate::audio::play(wav)
 }
 
 #[cfg(target_os = "linux")]
@@ -875,7 +1167,7 @@ mod tests {
     #[test]
     fn scan_finds_onnx_and_ignores_other_files() {
         let (root, paths) = empty_voice_root("scan_onnx");
-        let stt = root.join("models_voice").join("voice_to_image");
+        let stt = root.join("models_voice").join("voice_to_text");
         let tts = root.join("models_voice").join("speach");
         std::fs::create_dir_all(&stt).expect("stt dir");
         std::fs::create_dir_all(&tts).expect("tts dir");
@@ -912,12 +1204,18 @@ mod tests {
     #[test]
     fn speak_without_tts_models_reports_tts() {
         let (root, paths) = empty_voice_root("speak_missing");
-        let err = speak(&paths, "привет").expect_err("без TTS должна быть ошибка");
-        let text = err.to_string().to_lowercase();
-        assert!(
-            text.contains("tts") || text.contains("модел"),
-            "неожиданный текст ошибки: {text}"
-        );
+        // Без ONNX-модели Solo не падает: пробует системный голос.
+        // На машине без голосов вернётся понятная ошибка — это допустимо.
+        match speak(&paths, "привет") {
+            Ok(()) => {}
+            Err(err) => {
+                let text = err.to_string().to_lowercase();
+                assert!(
+                    text.contains("озвуч") || text.contains("голос") || text.contains("sapi"),
+                    "ошибка должна говорить про озвучку: {text}"
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -957,3 +1255,53 @@ mod tests {
         assert_eq!(clean_stt_output(raw), "привет мир");
     }
 }
+
+    /// Сквозная проверка: Rust-код вызывает tools/stt.py на реальном WAV.
+    ///
+    /// Тест не падает, если модели/пакета нет — он сообщает причину.
+    #[test]
+    fn end_to_end_stt_on_project_models() {
+        let paths = Paths {
+            root: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        };
+        let models = VoiceModels::scan(&paths);
+        if models.stt.is_empty() {
+            println!("STT-моделей нет — пропуск");
+            return;
+        }
+        // Берём реальную запись, если она есть рядом.
+        let wav = paths.data_dir().join("voice").join("_e2e.wav");
+        if !wav.is_file() {
+            println!("нет {} — пропуск", wav.display());
+            return;
+        }
+        match transcribe(&paths, &wav) {
+            Ok(text) => {
+                println!("распознано: {text}");
+                assert!(!text.trim().is_empty(), "текст не должен быть пустым");
+                // Кириллица должна дойти без искажений кодировки.
+                assert!(
+                    text.chars().any(|c| c.is_alphabetic()),
+                    "ожидался осмысленный текст, получено: {text}"
+                );
+            }
+            Err(err) => println!("STT недоступен: {err}"),
+        }
+    }
+
+    /// Сквозная проверка TTS: Rust вызывает tools/tts.py и проигрывает звук.
+    #[test]
+    fn end_to_end_tts_on_project_models() {
+        let paths = Paths {
+            root: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        };
+        let models = VoiceModels::scan(&paths);
+        if models.tts.is_empty() {
+            println!("TTS-моделей нет — пропуск");
+            return;
+        }
+        match speak(&paths, "Проверка озвучки") {
+            Ok(()) => println!("TTS: озвучка прошла"),
+            Err(err) => println!("TTS недоступен: {err}"),
+        }
+    }

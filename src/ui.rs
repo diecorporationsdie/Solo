@@ -219,6 +219,8 @@ pub struct SoloApp {
     voice_busy: bool,
     /// Канал результата распознавания: (приёмник, текст).
     voice_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// Системные голоса, найденные по кнопке (не дёргаем ОС каждый кадр).
+    pub voice_voices: Vec<String>,
     /// Хранилище сессий (контейнеры чатов с общим workspace).
     pub sessions: crate::sessions::SessionStore,
     /// Активная сессия в левом меню.
@@ -340,6 +342,7 @@ impl SoloApp {
             voice_status: crate::voice::VoiceStatus::default(),
             voice_busy: false,
             voice_rx: None,
+            voice_voices: Vec::new(),
             sessions: crate::sessions::SessionStore::load(&paths),
             active_session_id: None,
             pending_workspace: None,
@@ -2834,7 +2837,7 @@ impl SoloApp {
         if !self.voice_models.has_stt() {
             let msg = format!(
                 "STT-модель не найдена: положите .onnx в {}",
-                self.paths.root.join("models_voice").join("voice_to_image").display()
+                self.paths.root.join("models_voice").join("voice_to_text").display()
             );
             self.voice_status.message = Some(msg.clone());
             self.voice_status.is_error = true;

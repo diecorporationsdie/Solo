@@ -1298,70 +1298,266 @@ fn voice_tab(app: &mut SoloApp, ui: &mut egui::Ui) {
             &mut app.config.voice_output,
             RichText::new("Озвучивать ответы агента").size(11.5),
         )
-        .on_hover_text("Синтез речи через TTS-модель")
+        .on_hover_text("Синтез речи через TTS-модель или системный голос")
         .changed()
     {
         changed = true;
     }
 
-    ui.add_space(6.0);
+    ui.add_space(8.0);
+    section(ui, "ONNX-рантайм (папка onxx/)");
+    // Рантаймы лежат рядом с exe, как llama/: их можно копировать и обновлять.
+    let available = crate::onnx::available(&app.paths);
+    if available.is_empty() {
+        ui.label(
+            RichText::new(crate::onnx::install_hint())
+                .size(9.5)
+                .color(YELLOW),
+        );
+    } else {
+        for runtime in &available {
+            let complete = crate::onnx::is_complete(&runtime.dir);
+            ui.label(
+                RichText::new(format!(
+                    "{} · {}{}",
+                    runtime.provider.label(),
+                    runtime.dir.display(),
+                    if complete { "" } else { "  (неполный набор файлов)" }
+                ))
+                .size(9.5)
+                .monospace()
+                .color(if complete { ACCENT } else { YELLOW }),
+            );
+        }
+        let detected = crate::onnx::detect(&app.paths);
+        match detected {
+            Some(rt) => {
+                ui.label(
+                    RichText::new(format!(
+                        "Будет использован: {}{}",
+                        rt.provider.label(),
+                        if rt.provider == crate::onnx::Provider::Cuda {
+                            " (найдена NVIDIA)"
+                        } else {
+                            ""
+                        }
+                    ))
+                    .size(10.0)
+                    .color(ACCENT),
+                );
+            }
+            None => {
+                ui.label(
+                    RichText::new("Ни один набор не полон — см. подсказку ниже")
+                        .size(9.5)
+                        .color(YELLOW),
+                );
+            }
+        }
+    }
+
+    ui.add_space(8.0);
+    section(ui, "Модели (models_voice/)");
     ui.horizontal(|ui| {
-        if ui.button("Обновить список моделей").clicked() {
+        if ui.button("Обновить список").clicked() {
             app.voice_models = crate::voice::VoiceModels::scan(&app.paths);
         }
     });
 
+    // STT: выбор конкретной модели из папки.
     ui.add_space(4.0);
-    let stt_dir = app.paths.root.join("models_voice").join("voice_to_image");
-    let tts_dir = app.paths.root.join("models_voice").join("speach");
-
-    ui.label(
-        RichText::new(format!(
-            "STT (распознавание): {}",
-            if app.voice_models.has_stt() {
-                format!("найдено {}", app.voice_models.stt.len())
-            } else {
-                "нет моделей".to_string()
-            }
-        ))
-        .size(10.5)
-        .color(if app.voice_models.has_stt() { ACCENT } else { MUTED }),
-    );
-    ui.label(
-        RichText::new(format!("  {}", stt_dir.display()))
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("STT").size(11.0));
+        let current = if app.config.voice_stt_model.trim().is_empty() {
+            "первая найденная".to_string()
+        } else {
+            truncate(&app.config.voice_stt_model, 34)
+        };
+        egui::ComboBox::from_id_salt("voice_stt_model")
+            .selected_text(RichText::new(current).size(11.0))
+            .width(300.0)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(
+                        app.config.voice_stt_model.is_empty(),
+                        "первая найденная",
+                    )
+                    .clicked()
+                {
+                    app.config.voice_stt_model.clear();
+                    changed = true;
+                }
+                for path in &app.voice_models.stt {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    if ui
+                        .selectable_label(app.config.voice_stt_model == name, &name)
+                        .clicked()
+                    {
+                        app.config.voice_stt_model = name;
+                        changed = true;
+                    }
+                }
+            });
+    });
+    if app.voice_models.stt.is_empty() {
+        ui.label(
+            RichText::new(format!(
+                "  пусто: положите *.onnx в {}",
+                app.paths
+                    .voice_models_root()
+                    .join("voice_to_text")
+                    .display()
+            ))
             .size(9.5)
-            .monospace()
             .color(MUTED),
-    );
+        );
+    }
 
-    ui.label(
-        RichText::new(format!(
-            "TTS (синтез): {}",
-            if app.voice_models.has_tts() {
-                format!("найдено {}", app.voice_models.tts.len())
-            } else {
-                "нет моделей".to_string()
-            }
-        ))
-        .size(10.5)
-        .color(if app.voice_models.has_tts() { ACCENT } else { MUTED }),
-    );
-    ui.label(
-        RichText::new(format!("  {}", tts_dir.display()))
+    // TTS: выбор конкретной модели.
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("TTS").size(11.0));
+        let current = if app.config.voice_tts_model.trim().is_empty() {
+            "первая найденная".to_string()
+        } else {
+            truncate(&app.config.voice_tts_model, 34)
+        };
+        egui::ComboBox::from_id_salt("voice_tts_model")
+            .selected_text(RichText::new(current).size(11.0))
+            .width(300.0)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(
+                        app.config.voice_tts_model.is_empty(),
+                        "первая найденная",
+                    )
+                    .clicked()
+                {
+                    app.config.voice_tts_model.clear();
+                    changed = true;
+                }
+                for path in &app.voice_models.tts {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    if ui
+                        .selectable_label(app.config.voice_tts_model == name, &name)
+                        .clicked()
+                    {
+                        app.config.voice_tts_model = name;
+                        changed = true;
+                    }
+                }
+            });
+    });
+    if app.voice_models.tts.is_empty() {
+        ui.label(
+            RichText::new(format!(
+                "  пусто: положите *.onnx в {}",
+                app.paths.voice_models_root().join("speach").display()
+            ))
             .size(9.5)
-            .monospace()
             .color(MUTED),
-    );
+        );
+    }
 
+    // Голос озвучки: системный или из списка.
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Язык распознавания").size(11.0));
+        let current = if app.config.voice_stt_language.trim().is_empty() {
+            "ru (русский)".to_string()
+        } else {
+            app.config.voice_stt_language.clone()
+        };
+        egui::ComboBox::from_id_salt("voice_stt_language")
+            .selected_text(RichText::new(current).size(11.0))
+            .width(220.0)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(
+                        app.config.voice_stt_language.is_empty(),
+                        "ru (русский)",
+                    )
+                    .clicked()
+                {
+                    app.config.voice_stt_language.clear();
+                    changed = true;
+                }
+                for (code, label) in [
+                    ("ru", "ru — русский"),
+                    ("en", "en — английский"),
+                    ("de", "de — немецкий"),
+                    ("fr", "fr — французский"),
+                    ("auto", "auto — автоопределение"),
+                ] {
+                    if ui
+                        .selectable_label(app.config.voice_stt_language == code, label)
+                        .clicked()
+                    {
+                        app.config.voice_stt_language = code.to_string();
+                        changed = true;
+                    }
+                }
+            });
+        ui.label(
+            RichText::new("whisper точнее, когда язык задан явно")
+                .size(9.0)
+                .color(MUTED),
+        );
+    });
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Голос").size(11.0));
+        let current = if app.config.voice_tts_voice.trim().is_empty() {
+            "системный по умолчанию".to_string()
+        } else {
+            app.config.voice_tts_voice.clone()
+        };
+        egui::ComboBox::from_id_salt("voice_tts_voice")
+            .selected_text(RichText::new(current).size(11.0))
+            .width(300.0)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(
+                        app.config.voice_tts_voice.is_empty(),
+                        "системный по умолчанию",
+                    )
+                    .clicked()
+                {
+                    app.config.voice_tts_voice.clear();
+                    changed = true;
+                }
+                for voice in &app.voice_voices {
+                    if ui
+                        .selectable_label(app.config.voice_tts_voice == *voice, voice)
+                        .clicked()
+                    {
+                        app.config.voice_tts_voice = voice.clone();
+                        changed = true;
+                    }
+                }
+            });
+        if ui
+            .button(RichText::new("Найти голоса").size(9.5))
+            .on_hover_text("Спросить систему, какие голоса установлены")
+            .clicked()
+        {
+            app.voice_voices = crate::audio::system_voices();
+        }
+    });
+
+    // Как именно работает голос на этой машине.
     ui.add_space(6.0);
+    let engine = crate::voice::engine_summary(&app.paths);
     ui.label(
-        RichText::new(
-            "Для работы нужны внешние рантаймы: ffmpeg/arecord (запись), \
-             tools/stt.py или whisper-cli (STT), piper (TTS). Без них Solo покажет \
-             понятную ошибку, а не упадёт.",
-        )
-        .size(9.5)
-        .color(MUTED),
+        RichText::new(engine)
+            .size(9.5)
+            .color(MUTED),
     );
 
     if let Some(message) = &app.voice_status.message {
@@ -1377,6 +1573,7 @@ fn voice_tab(app: &mut SoloApp, ui: &mut egui::Ui) {
         app.save_config_now();
     }
 }
+
 
 /// Открывает папку в системном файловом менеджере.
 fn open_in_file_manager(path: &std::path::Path) {
