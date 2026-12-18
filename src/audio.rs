@@ -9,6 +9,7 @@
 //! piper озвучка идёт через системный SAPI (Windows) или `espeak`/`say`.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Запись идёт прямо сейчас.
 pub struct NativeRecording {
@@ -320,8 +321,89 @@ pub fn stop(rec: NativeRecording) -> anyhow::Result<PathBuf> {
     imp::stop(rec)
 }
 
+/// Текущее воспроизведение: держим процесс, чтобы его можно было прервать.
+static PLAYING: Mutex<Option<std::process::Child>> = Mutex::new(None);
+
+/// Захват слота воспроизведения без `unwrap`.
+fn playing_slot() -> std::sync::MutexGuard<'static, Option<std::process::Child>> {
+    match PLAYING.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Идёт ли озвучка прямо сейчас (для индикатора в UI).
+pub fn is_playing() -> bool {
+    let mut slot = playing_slot();
+    match slot.as_mut() {
+        Some(child) => {
+            // Процесс мог уже завершиться сам — тогда чистим слот.
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => {
+                    *slot = None;
+                    false
+                }
+                Ok(None) => true,
+            }
+        }
+        None => false,
+    }
+}
+
+/// Прерывает озвучку: убивает процесс плеера.
+///
+/// Возвращает `true`, если действительно что-то останавливали.
+pub fn stop_playing() -> bool {
+    let mut slot = playing_slot();
+    match slot.take() {
+        Some(mut child) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            true
+        }
+        None => false,
+    }
+}
+
 /// Воспроизведение WAV штатными средствами ОС.
+///
+/// Процесс запускается в фоне и запоминается: `stop_playing` может его прервать.
 pub fn play(path: &Path) -> anyhow::Result<()> {
+    // Предыдущую озвучку обязательно гасим: иначе они наложатся друг на друга.
+    stop_playing();
+    spawn_player(path)?;
+
+    // Ждём завершения, но с проверкой: пользователь мог нажать «стоп».
+    // Слот — единственный владелец процесса, поэтому опрашиваем его состояние.
+    loop {
+        let mut slot = playing_slot();
+        let Some(child) = slot.as_mut() else {
+            // Слот очистили снаружи: значит, озвучку прервали.
+            return Ok(());
+        };
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                *slot = None;
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("Плеер завершился с ошибкой"))
+                };
+            }
+            Ok(None) => {
+                drop(slot);
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+            Err(err) => {
+                *slot = None;
+                return Err(anyhow::anyhow!("Плеер не отвечает: {err}"));
+            }
+        }
+    }
+}
+
+/// Запускает плеер и кладёт процесс в общий слот.
+fn spawn_player(path: &Path) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         // SoundPlayer — часть .NET Framework, есть в любой Windows.
@@ -329,39 +411,39 @@ pub fn play(path: &Path) -> anyhow::Result<()> {
             "$p = New-Object Media.SoundPlayer '{}'; $p.PlaySync()",
             path.display().to_string().replace('\'', "''")
         );
-        let out = std::process::Command::new("powershell")
+        let child = std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .output()
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
             .map_err(|err| anyhow::anyhow!("Не удалось запустить воспроизведение: {err}"))?;
-        if !out.status.success() {
-            let text = String::from_utf8_lossy(&out.stderr);
-            anyhow::bail!("Воспроизведение не удалось: {}", text.trim());
-        }
+        *playing_slot() = Some(child);
         Ok(())
     }
     #[cfg(target_os = "linux")]
     {
-        for program in ["aplay", "paplay", "ffplay"] {
-            if let Ok(out) = std::process::Command::new(program)
+        for program in ["aplay", "paplay"] {
+            if let Ok(child) = std::process::Command::new(program)
                 .arg(path)
-                .output()
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
             {
-                if out.status.success() {
-                    return Ok(());
-                }
+                *playing_slot() = Some(child);
+                return Ok(());
             }
         }
         anyhow::bail!("Нет плеера: установите alsa-utils (aplay) или pulseaudio-utils (paplay).")
     }
     #[cfg(target_os = "macos")]
     {
-        let out = std::process::Command::new("afplay")
+        let child = std::process::Command::new("afplay")
             .arg(path)
-            .output()
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
             .map_err(|err| anyhow::anyhow!("Не удалось запустить afplay: {err}"))?;
-        if !out.status.success() {
-            anyhow::bail!("afplay не смог воспроизвести файл.");
-        }
+        *playing_slot() = Some(child);
         Ok(())
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]

@@ -20,22 +20,92 @@ use crate::ui_tasks::{self, TaskEditor};
 
 // ---------- Палитра ----------
 
-pub const BG: Color32 = Color32::from_rgb(0x0E, 0x11, 0x16);
-pub const PANEL: Color32 = Color32::from_rgb(0x14, 0x19, 0x20);
-pub const PANEL_2: Color32 = Color32::from_rgb(0x1A, 0x20, 0x29);
-pub const PANEL_3: Color32 = Color32::from_rgb(0x21, 0x28, 0x33);
-pub const BORDER: Color32 = Color32::from_rgb(0x24, 0x2C, 0x38);
-pub const TEXT: Color32 = Color32::from_rgb(0xD8, 0xDE, 0xE9);
-pub const MUTED: Color32 = Color32::from_rgb(0x7C, 0x88, 0x99);
-pub const ACCENT: Color32 = Color32::from_rgb(0x4C, 0xC3, 0x8A);
-pub const BLUE: Color32 = Color32::from_rgb(0x4C, 0x8D, 0xFF);
-pub const YELLOW: Color32 = Color32::from_rgb(0xE5, 0xB5, 0x67);
-pub const RED: Color32 = Color32::from_rgb(0xE0, 0x6C, 0x75);
+// Палитра живёт в `theme.rs` — здесь только реэкспорт для удобства панелей.
+pub use crate::theme::{
+    ACCENT, BG, BLUE, BORDER, BORDER_HI, FAINT, MAGENTA, MUTED, PANEL, PANEL_2,
+    PANEL_3, RED, TEXT, YELLOW,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Chat,
     Tasks,
+}
+
+/// Вкладка средней области: общение или история действий.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainTab {
+    /// Чат и поле промпта.
+    Chat,
+    /// Что делал агент: инструменты, делегирование, этапы.
+    Actions,
+}
+
+/// Одно действие агента в истории — для вкладки «Действия».
+#[derive(Debug, Clone)]
+pub struct ActionEvent {
+    /// Что произошло: `tool`, `delegate`, `answer`, `context`, `voice`, `error`.
+    pub kind: &'static str,
+    /// Заголовок: имя инструмента, агента или этап.
+    pub title: String,
+    /// Краткое описание/аргументы.
+    pub detail: String,
+    /// Полный текст результата (свёрнут по умолчанию).
+    pub output: String,
+    /// Успешно ли завершилось.
+    pub ok: bool,
+    /// Время события.
+    pub at: i64,
+    /// Длительность в секундах, если известна.
+    pub duration: Option<f32>,
+}
+
+impl ActionEvent {
+    pub fn new(kind: &'static str, title: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            title: title.into(),
+            detail: detail.into(),
+            output: String::new(),
+            ok: true,
+            at: crate::storage::now_unix(),
+            duration: None,
+        }
+    }
+
+    /// Иконка по типу события.
+    pub fn icon(&self) -> Icon {
+        match self.kind {
+            "tool" => Icon::Terminal,
+            "delegate" => Icon::Cubes,
+            "answer" => Icon::Chat,
+            "context" => Icon::Hourglass,
+            "voice" => Icon::Wave,
+            "error" => Icon::Warn,
+            _ => Icon::Dot,
+        }
+    }
+
+    /// Цвет тега по типу события.
+    pub fn color(&self) -> Color32 {
+        if !self.ok {
+            return RED;
+        }
+        crate::theme::tag_color(self.kind)
+    }
+
+    /// Подпись тега.
+    pub fn tag(&self) -> &'static str {
+        match self.kind {
+            "tool" => "ИНСТРУМЕНТ",
+            "delegate" => "АГЕНТ",
+            "answer" => "ОТВЕТ",
+            "context" => "КОНТЕКСТ",
+            "voice" => "ГОЛОС",
+            "error" => "ОШИБКА",
+            _ => "СОБЫТИЕ",
+        }
+    }
 }
 
 /// Раздел левой панели.
@@ -221,6 +291,10 @@ pub struct SoloApp {
     voice_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// Системные голоса, найденные по кнопке (не дёргаем ОС каждый кадр).
     pub voice_voices: Vec<String>,
+    /// Активная вкладка средней области: общение или действия.
+    pub main_tab: MainTab,
+    /// История действий агента для вкладки «Действия».
+    pub actions_log: Vec<ActionEvent>,
     /// Хранилище сессий (контейнеры чатов с общим workspace).
     pub sessions: crate::sessions::SessionStore,
     /// Активная сессия в левом меню.
@@ -254,7 +328,7 @@ pub struct SoloApp {
 }
 
 impl SoloApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let paths = Paths::discover();
         let _ = paths.ensure();
         let mut config = AppConfig::load(&paths);
@@ -343,6 +417,8 @@ impl SoloApp {
             voice_busy: false,
             voice_rx: None,
             voice_voices: Vec::new(),
+            main_tab: MainTab::Chat,
+            actions_log: Vec::new(),
             sessions: crate::sessions::SessionStore::load(&paths),
             active_session_id: None,
             pending_workspace: None,
@@ -360,6 +436,8 @@ impl SoloApp {
 
         // Сессии: миграция старых чатов в дефолтную сессию и выбор активной.
         app.init_sessions();
+        // Демо-события для скриншотов: только при SOLO_DEMO_ACTIONS=1.
+        app.seed_demo_actions();
 
         // Выбираем последний чат или создаём пустой.
         if let Some(first) = app.index.first().map(|entry| entry.id.clone()) {
@@ -367,6 +445,8 @@ impl SoloApp {
         } else {
             app.new_chat();
         }
+        // Демо-сообщения для скриншотов: только при SOLO_DEMO_CHAT=1.
+        app.seed_demo_chat();
 
         // Автовыбор бэкенда: если настроенный CPU-движок отсутствует, а GPU есть —
         // переключаемся на доступный, чтобы приложение работало «из коробки».
@@ -467,6 +547,11 @@ impl SoloApp {
     /// Доступ к открытому чату для панелей настроек и субагентов.
     pub fn current_chat(&self) -> Option<&Chat> {
         self.chat.as_ref()
+    }
+
+    /// Изменяемый доступ к чату — для демо-данных и панелей.
+    pub fn chat_mut(&mut self) -> Option<&mut Chat> {
+        self.chat.as_mut()
     }
 
     /// Отложенный перезапуск сервера (применится в начале следующего кадра).
@@ -997,10 +1082,36 @@ impl SoloApp {
         if let Some(outcome) = &done {
             self.core.runner.report_tok_per_sec(outcome.tok_per_sec);
             self.live_tps = outcome.tok_per_sec;
+            // Событие в историю: агент ответил (с таймингами и скоростью).
+            let mut event = ActionEvent::new(
+                "answer",
+                format!("Ответ · {}", truncate(&agent, 24)),
+                format!(
+                    "{:.1} tok/s · думала {} · писала {}",
+                    outcome.tok_per_sec,
+                    outcome
+                        .think_secs()
+                        .map(format_secs)
+                        .unwrap_or_else(|| "—".to_string()),
+                    format_secs(outcome.answer_secs())
+                ),
+            );
+            event.duration = Some(outcome.answer_secs());
+            event.output = crate::context::truncate_chars(&outcome.text, 2000);
+            self.push_action(event);
         }
         let had_error = failed.is_some();
         if let Some(err) = failed {
             self.set_toast(format!("Ошибка генерации: {err}"));
+            self.push_action(ActionEvent {
+                kind: "error",
+                title: "Ошибка генерации".to_string(),
+                detail: crate::context::truncate_chars(&err, 200),
+                output: String::new(),
+                ok: false,
+                at: storage::now_unix(),
+                duration: None,
+            });
         }
         if cancelled {
             self.set_toast("Генерация остановлена");
@@ -1096,6 +1207,17 @@ impl SoloApp {
 
         for output in &results {
             self.tool_log.push(output.clone());
+        }
+        // История действий: каждый вызов инструмента — отдельный узел.
+        for (call, output) in calls.iter().zip(results.iter()) {
+            let mut event = ActionEvent::new(
+                if output.ok { "tool" } else { "error" },
+                call.name.clone(),
+                compact_args(&call.arguments),
+            );
+            event.ok = output.ok;
+            event.output = output.content.clone();
+            self.push_action(event);
         }
 
         // Добавляем результаты в чат как сообщение системы (видимое пользователю).
@@ -1879,6 +2001,18 @@ impl SoloApp {
                         "Сжато {} сообщений в сводку",
                         compression.replaced
                     ));
+                    // Событие в историю действий: контекст сжат.
+                    let mut event = ActionEvent::new(
+                        "context",
+                        "Контекст сжат",
+                        format!(
+                            "{} сообщений → сводка на {} символов",
+                            compression.replaced,
+                            summary.chars().count()
+                        ),
+                    );
+                    event.output = summary.clone();
+                    self.push_action(event);
                 }
                 self.save_chat();
             }
@@ -2467,6 +2601,25 @@ impl SoloApp {
             );
         }
         self.subagents.last_result = Some(block.clone());
+        // История действий: делегирование субагенту — отдельный узел с тегом.
+        for result in &results {
+            let mut event = ActionEvent::new(
+                if result.ok { "delegate" } else { "error" },
+                format!("Субагент «{}»", result.agent),
+                crate::context::truncate_chars(&result.summary, 200),
+            );
+            event.ok = result.ok;
+            event.output = result.content.clone();
+            event.detail = format!(
+                "шаги: {}",
+                if result.steps.is_empty() {
+                    "—".to_string()
+                } else {
+                    result.steps.join(" → ")
+                }
+            );
+            self.push_action(event);
+        }
 
         // Результаты — одним сообщением: модель увидит их в контексте,
         // а пользователь — в истории. Затем просим свести итог.
@@ -2702,10 +2855,20 @@ impl SoloApp {
 
         ui.horizontal(|ui| {
             let label = if busy { "Стоп" } else { "Выполнить" };
+            // Единый стиль кнопок: главная — акцентная, остальные — обычные.
+            let run_button = if busy {
+                egui::Button::new(RichText::new(label).size(12.0).strong().color(BG))
+                    .fill(RED)
+                    .stroke(Stroke::new(1.0_f32, RED))
+                    .corner_radius(CornerRadius::same(crate::theme::RADIUS_SM))
+                    .min_size(Vec2::new(0.0, crate::theme::BUTTON_H))
+            } else {
+                crate::theme::button_primary(label)
+            };
             if ui
                 .add_enabled(
                     !busy && !self.command_input.trim().is_empty(),
-                    egui::Button::new(RichText::new(label).size(11.5)),
+                    run_button,
                 )
                 .clicked()
             {
@@ -2721,7 +2884,7 @@ impl SoloApp {
             if ui
                 .add_enabled(
                     !busy && !self.command_input.trim().is_empty(),
-                    egui::Button::new(RichText::new("Сохранить").size(11.0)),
+                    crate::theme::button("Сохранить"),
                 )
                 .on_hover_text("Сохранить как переиспользуемую команду")
                 .clicked()
@@ -2729,7 +2892,7 @@ impl SoloApp {
                 self.command_save_pending = true;
             }
             if ui
-                .add_enabled(!busy, egui::Button::new(RichText::new("Очистить").size(11.0)))
+                .add_enabled(!busy, crate::theme::button("Очистить"))
                 .clicked()
             {
                 self.command_output.clear();
@@ -2920,6 +3083,12 @@ impl SoloApp {
                 self.voice_status.message = Some("Распознано".to_string());
                 self.voice_status.is_error = false;
                 crate::voice::log_event(&self.paths, "STT вернул текст");
+                // Событие в историю: голос распознан.
+                self.push_action(ActionEvent::new(
+                    "voice",
+                    "Распознана речь",
+                    truncate(text.trim(), 140),
+                ));
             }
             Ok(_) => {
                 self.voice_status.message = Some("Речь не распознана".to_string());
@@ -2965,12 +3134,7 @@ impl SoloApp {
 fn top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top_bar")
             .exact_height(48.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(PANEL)
-                    .inner_margin(Margin::symmetric(12, 0))
-                    .stroke(Stroke::new(1.0_f32, BORDER)),
-            )
+            .frame(crate::theme::panel().inner_margin(Margin::symmetric(14, 0)))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(RichText::new("Solo").size(19.0).strong().color(TEXT));
@@ -2986,8 +3150,9 @@ fn top_bar(&mut self, ctx: &egui::Context) {
                         Phase::Stopped => (MUTED, "offline"),
                     };
                     let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 4.0, color);
+                    // Индикатор со свечением: видно и на тёмном фоне.
+                    icons::status_dot(ui, color, 10.0);
+                    let _ = dot_rect;
                     let name = pretty_model(&status.model);
                     let backend = self.config.backend.label();
                     let shown = if name.is_empty() {
@@ -3159,52 +3324,15 @@ fn top_bar(&mut self, ctx: &egui::Context) {
             .resizable(true)
             .default_width(258.0)
             .width_range(190.0..=420.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(PANEL)
-                    .inner_margin(Margin::symmetric(10, 10))
-                    .stroke(Stroke::new(1.0_f32, BORDER)),
-            )
+            .frame(crate::theme::panel().inner_margin(Margin::symmetric(12, 12)))
             .show(ctx, |ui| {
                 // Два раздела: обычные чаты и одноразовые команды.
                 ui.horizontal(|ui| {
-                    let chat_color = if self.sidebar_tab == SidebarTab::Chats {
-                        TEXT
-                    } else {
-                        MUTED
-                    };
-                    let cmd_color = if self.sidebar_tab == SidebarTab::Commands {
-                        TEXT
-                    } else {
-                        MUTED
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Чаты").size(12.5).color(chat_color))
-                                .fill(if self.sidebar_tab == SidebarTab::Chats {
-                                    PANEL_3
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .stroke(Stroke::new(1.0_f32, BORDER))
-                                .corner_radius(CornerRadius::same(5)),
-                        )
-                        .clicked()
-                    {
+                    let half = (ui.available_width() - 4.0) / 2.0;
+                    if segment_tab(ui, "Чаты", self.sidebar_tab == SidebarTab::Chats, half) {
                         self.sidebar_tab = SidebarTab::Chats;
                     }
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Команды").size(12.5).color(cmd_color))
-                                .fill(if self.sidebar_tab == SidebarTab::Commands {
-                                    PANEL_3
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .stroke(Stroke::new(1.0_f32, BORDER))
-                                .corner_radius(CornerRadius::same(5)),
-                        )
-                        .clicked()
+                    if segment_tab(ui, "Команды", self.sidebar_tab == SidebarTab::Commands, half)
                     {
                         self.sidebar_tab = SidebarTab::Commands;
                     }
@@ -3611,18 +3739,19 @@ let query = self.search.trim().to_lowercase();
                     let streaming = self.stream.is_some();
                     let can_send = self.can_send();
                     let send_text = if streaming { "Стоп" } else { "Отправить" };
-                    let fill = if streaming {
-                        Color32::from_rgb(0x4A, 0x2A, 0x2E)
-                    } else if can_send {
-                        Color32::from_rgb(0x1C, 0x3A, 0x2C)
+                    // Единый стиль: акцентная заливка для действия, красная для стопа.
+                    let btn = if streaming {
+                        egui::Button::new(
+                            RichText::new(send_text).size(13.0).strong().color(BG),
+                        )
+                        .fill(RED)
+                        .stroke(Stroke::new(1.0_f32, RED))
+                        .corner_radius(CornerRadius::same(crate::theme::RADIUS_SM))
+                        .min_size(Vec2::new(132.0, crate::theme::BUTTON_H))
                     } else {
-                        PANEL_3
+                        crate::theme::button_primary(send_text)
+                            .min_size(Vec2::new(132.0, crate::theme::BUTTON_H))
                     };
-                    let btn = egui::Button::new(RichText::new(send_text).size(13.0).color(TEXT))
-                        .fill(fill)
-                        .stroke(Stroke::new(1.0_f32, BORDER))
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(Vec2::new(132.0, 30.0));
                     let button_response = ui.add_enabled(streaming || can_send, btn);
                     // Иконка «стоп»/«отправить» рисуется вектором поверх кнопки.
                     let btn_rect = button_response.rect;
@@ -3631,7 +3760,7 @@ let query = self.search.trim().to_lowercase();
                         egui::pos2(btn_rect.min.x + 10.0, btn_rect.center().y - icon_size / 2.0),
                         Vec2::splat(icon_size),
                     );
-                    let icon_color = if streaming || can_send { TEXT } else { MUTED };
+                    let icon_color = if streaming || can_send { BG } else { MUTED };
                     icons::draw(
                         ui.painter(),
                         if streaming { Icon::Stop } else { Icon::Send },
@@ -3648,7 +3777,7 @@ let query = self.search.trim().to_lowercase();
                     }
                     ui.add_space(6.0);
                     if ui
-                        .button(RichText::new("Очистить").size(12.0))
+                        .add(crate::theme::button("Очистить"))
                         .on_hover_text("Очистить поле ввода")
                         .clicked()
                     {
@@ -3730,6 +3859,17 @@ let query = self.search.trim().to_lowercase();
             .show(ctx, |ui| {
                 // Панель навигации по длинному диалогу.
                 ui.horizontal(|ui| {
+                    // Табы средней области: общение и действия агента.
+                    for (tab, label, icon) in [
+                        (MainTab::Chat, "Общение", Icon::Chat),
+                        (MainTab::Actions, "Действия", Icon::Cubes),
+                    ] {
+                        let active = self.main_tab == tab;
+                        if segment_tab_icon(ui, label, icon, active, 108.0) {
+                            self.main_tab = tab;
+                        }
+                    }
+                    ui.add_space(12.0);
                     let title = self
                         .chat
                         .as_ref()
@@ -3814,6 +3954,12 @@ let query = self.search.trim().to_lowercase();
                 self.context_bar(ui);
                 ui.add_space(4.0);
 
+                // Вкладка «Действия» показывает нод-историю агента вместо чата.
+                if self.main_tab == MainTab::Actions {
+                    self.actions_view(ui);
+                    return;
+                }
+
                 let mut scroll_to: Option<ScrollTarget> = self.pending_scroll.take();
                 if scroll_to.is_none() && self.stick_bottom {
                     scroll_to = Some(ScrollTarget::Bottom);
@@ -3838,6 +3984,8 @@ let query = self.search.trim().to_lowercase();
                             return;
                         }
                         let streaming_active = self.stream.is_some();
+                        // Идёт ли озвучка: показываем «стоп» и пульс в облачке.
+                        let speaking_active = crate::audio::is_playing();
                         // Читаем сообщения по ссылке, без клонирования всего диалога:
                         // на длинных чатах копирование строк каждый кадр заметно тормозит.
                         let Some(chat) = self.chat.as_ref() else {
@@ -3850,8 +3998,11 @@ let query = self.search.trim().to_lowercase();
                                 ui,
                                 idx,
                                 message,
-                                streaming_last,
-                                self.highlight_msg == Some(idx),
+                                CardFlags {
+                                    streaming: streaming_last,
+                                    highlighted: self.highlight_msg == Some(idx),
+                                    speaking: speaking_active,
+                                },
                                 &mut self.cm_cache,
                                 &mut actions,
                             );
@@ -3927,6 +4078,15 @@ let query = self.search.trim().to_lowercase();
                             }
                             self.save_chat();
                             self.focus_input = true;
+                        }
+                        MessageAction::Speak(text) => {
+                            self.speak_answer(ctx, &text);
+                        }
+                        MessageAction::StopSpeech => {
+                            if crate::audio::stop_playing() {
+                                crate::voice::log_event(&self.paths, "озвучка прервана");
+                                self.set_toast("Озвучка остановлена");
+                            }
                         }
                     }
                 }
@@ -4471,25 +4631,49 @@ enum MessageAction {
     ToPrompt(String),
     Remove(usize),
     Retry(usize),
+    /// Озвучить текст сообщения.
+    Speak(String),
+    /// Остановить текущую озвучку.
+    StopSpeech,
 }
 
 /// Собирает карточку сообщения; возвращает её прямоугольник для навигации.
+///
+/// Флаги отображения собраны в [`CardFlags`], чтобы сигнатура оставалась
+/// читаемой: у функции и так много параметров.
+struct CardFlags {
+    streaming: bool,
+    highlighted: bool,
+    speaking: bool,
+}
+
 fn message_card(
     ui: &mut egui::Ui,
     idx: usize,
     message: &ChatMessage,
-    streaming: bool,
-    highlighted: bool,
+    flags: CardFlags,
     cache: &mut CommonMarkCache,
     actions: &mut Vec<MessageAction>,
 ) -> Rect {
+    let CardFlags {
+        streaming,
+        highlighted,
+        speaking,
+    } = flags;
     let is_user = message.role == Role::User;
+    // Фон карточки заметно отличается от фона окна: текст должен читаться,
+    // а не сливаться. Пользователь — циановый акцент, агент — белый.
     let fill = if is_user {
-        Color32::from_rgb(0x18, 0x22, 0x2E)
+        crate::theme::with_alpha(ACCENT, 14)
     } else {
-        PANEL_2
+        PANEL_3
     };
-    let accent = if is_user { BLUE } else { ACCENT };
+    let accent = if is_user { ACCENT } else { MAGENTA };
+    let border = if is_user {
+        crate::theme::with_alpha(ACCENT, 90)
+    } else {
+        BORDER_HI
+    };
 
     // Подсветка сообщения, к которому перешли из панели истории.
     if highlighted {
@@ -4497,15 +4681,15 @@ fn message_card(
         ui.painter().rect_filled(
             rect.expand2(Vec2::new(4.0, 2.0)),
             8.0,
-            Color32::from_rgba_unmultiplied(0x4C, 0xC3, 0x8A, 26),
+            crate::theme::with_alpha(ACCENT, 30),
         );
     }
 
     let frame = egui::Frame::new()
         .fill(fill)
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(12, 10))
-        .stroke(Stroke::new(1.0_f32, BORDER));
+        .corner_radius(CornerRadius::same(crate::theme::RADIUS))
+        .inner_margin(Margin::symmetric(14, 12))
+        .stroke(Stroke::new(1.0_f32, border));
 
     let response = frame
         .show(ui, |ui| {
@@ -4575,6 +4759,47 @@ fn message_card(
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Озвучка: если ответ звучит — показываем «стоп» и пульс,
+                    // иначе иконку «проиграть». Работает только для ответов агента.
+                    if !is_user && !message.content.trim().is_empty() {
+                        if speaking {
+                            // Пульсирующий индикатор: видно, что идёт озвучка.
+                            let phase = ui.input(|i| i.time) as f32;
+                            let radius = 4.0 + (phase * 3.0).sin() * 1.4;
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                            let center = dot_rect.center();
+                            ui.painter().circle_filled(
+                                center,
+                                radius + 2.5,
+                                crate::theme::with_alpha(ACCENT, 40),
+                            );
+                            ui.painter().circle_filled(center, radius, ACCENT);
+                            // Перерисовываем каждый кадр — анимация должна жить.
+                            ui.ctx().request_repaint();
+                            if icons::toolbar_button(
+                                ui,
+                                Icon::Stop,
+                                20.0,
+                                RED,
+                                "Остановить озвучку",
+                            )
+                            .clicked()
+                            {
+                                actions.push(MessageAction::StopSpeech);
+                            }
+                        } else if icons::toolbar_button(
+                            ui,
+                            Icon::Wave,
+                            20.0,
+                            MUTED,
+                            "Озвучить ответ",
+                        )
+                        .clicked()
+                        {
+                            actions.push(MessageAction::Speak(message.content.clone()));
+                        }
+                    }
                     if icons::toolbar_button(ui, Icon::Close, 20.0, MUTED, "Удалить сообщение")
                         .clicked()
                     {
@@ -4621,9 +4846,17 @@ fn message_card(
                         if text.trim().is_empty() {
                             continue;
                         }
-                        ui.add_space(2.0);
-                        CommonMarkViewer::new().show(ui, cache, &text);
-                        ui.add_space(2.0);
+                        ui.add_space(4.0);
+                        // Текст сообщения — самый важный элемент интерфейса:
+                        // крупнее базового, почти белый, с воздухом между абзацами.
+                        ui.scope(|ui| {
+                            ui.style_mut().override_text_style =
+                                Some(egui::TextStyle::Body);
+                            ui.visuals_mut().override_text_color = Some(TEXT);
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            CommonMarkViewer::new().show(ui, cache, &text);
+                        });
+                        ui.add_space(4.0);
                     }
                     Segment::Code { lang, code } => {
                         code_block(ui, &lang, &code, actions);
@@ -4849,54 +5082,71 @@ fn compact_args(args: &serde_json::Value) -> String {
 }
 
 fn apply_style(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = PANEL;
-    visuals.window_fill = PANEL_2;
-    visuals.extreme_bg_color = Color32::from_rgb(0x0A, 0x0D, 0x12);
-    visuals.faint_bg_color = PANEL_2;
-    visuals.override_text_color = Some(TEXT);
-    visuals.widgets.noninteractive.bg_fill = PANEL;
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, MUTED);
-    visuals.widgets.inactive.bg_fill = PANEL_3;
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(5);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x2A, 0x33, 0x40);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(5);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(0x33, 0x3E, 0x4D);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.active.corner_radius = CornerRadius::same(5);
-    visuals.selection.bg_fill = Color32::from_rgb(0x25, 0x45, 0x63);
-    visuals.selection.stroke = Stroke::new(1.0_f32, BLUE);
-    visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
-    visuals.window_corner_radius = CornerRadius::same(10);
-    visuals.menu_corner_radius = CornerRadius::same(6);
-    visuals.striped = true;
-    ctx.set_visuals(visuals);
+    // Вся тема — в одном месте (theme.rs), панели только используют константы.
+    crate::theme::install(ctx);
+}
 
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.button_padding = Vec2::new(8.0, 4.0);
-    style.spacing.interact_size.y = 24.0;
-    style.spacing.scroll = egui::style::ScrollStyle::thin();
-    style.text_styles.insert(
-        egui::TextStyle::Small,
-        FontId::proportional(11.0),
+/// Сегментная вкладка: единый вид для «Чаты/Команды», «Общение/Действия».
+///
+/// Возвращает `true`, если пользователь щёлкнул именно по этой вкладке.
+fn segment_tab(ui: &mut egui::Ui, label: &str, active: bool, width: f32) -> bool {
+    let color = if active { ACCENT } else { MUTED };
+    let fill = if active {
+        crate::theme::chip_bg(ACCENT)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if active {
+        Stroke::new(1.0_f32, crate::theme::chip_border(ACCENT))
+    } else {
+        Stroke::NONE
+    };
+    let button = egui::Button::new(RichText::new(label).size(12.0).strong().color(color))
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(crate::theme::RADIUS_SM))
+        .min_size(Vec2::new(width.max(60.0), 28.0));
+    ui.add(button).clicked()
+}
+
+/// Вкладка с иконкой внутри кнопки: иконка и текст — единое целое.
+fn segment_tab_icon(
+    ui: &mut egui::Ui,
+    label: &str,
+    icon: Icon,
+    active: bool,
+    width: f32,
+) -> bool {
+    let color = if active { ACCENT } else { MUTED };
+    let fill = if active {
+        crate::theme::chip_bg(ACCENT)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if active {
+        Stroke::new(1.0_f32, crate::theme::chip_border(ACCENT))
+    } else {
+        Stroke::NONE
+    };
+    // Текст с отступом слева: место под иконку.
+    let button = egui::Button::new(
+        RichText::new(format!("      {label}"))
+            .size(12.0)
+            .strong()
+            .color(color),
+    )
+    .fill(fill)
+    .stroke(stroke)
+    .corner_radius(CornerRadius::same(crate::theme::RADIUS_SM))
+    .min_size(Vec2::new(width.max(72.0), 28.0));
+    let response = ui.add(button);
+    // Иконка рисуется внутри прямоугольника кнопки — слева от текста.
+    let icon_rect = Rect::from_center_size(
+        egui::pos2(response.rect.left() + 16.0, response.rect.center().y),
+        Vec2::splat(14.0),
     );
-    style
-        .text_styles
-        .insert(egui::TextStyle::Body, FontId::proportional(13.5));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Button, FontId::proportional(13.0));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Monospace, FontId::monospace(12.5));
-    style.text_styles.insert(
-        egui::TextStyle::Heading,
-        FontId::proportional(18.0),
-    );
-    ctx.set_style(style);
+    icons::draw(ui.painter(), icon, icon_rect, color, 1.6);
+    response.clicked()
 }
 
 impl eframe::App for SoloApp {
@@ -4945,7 +5195,10 @@ impl eframe::App for SoloApp {
 
         match self.view {
             View::Chat => {
-                self.chat_panel(ctx);
+                // Панель промпта нужна только на вкладке «Общение».
+                if self.main_tab == MainTab::Chat {
+                    self.chat_panel(ctx);
+                }
                 self.context_history_panel(ctx);
                 self.central_chat(ctx);
             }

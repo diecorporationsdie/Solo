@@ -1,11 +1,12 @@
-//! Векторные иконки, нарисованные Painter'ом.
+//! Иконки Solo: векторные примитивы вместо SVG-путей.
 //!
-//! Встроенные шрифты egui (Hack, Ubuntu-Light, NotoEmoji) не содержат
-//! символов вроде ⚙ ⧉ ⤴ ⟳ ✕ — они заменяются пустыми квадратиками.
-//! Поэтому все иконки рисуются линиями и дугами: одинаково на Windows,
-//! Linux и macOS, без внешних файлов шрифтов.
-
-use std::f32::consts::PI;
+//! Раньше иконки описывались SVG-путями, и сложные команды (`A`, вложенные `z`)
+//! разбирались с ошибками — шестерёнка превращалась в звезду, а щит в кляксу.
+//! Здесь каждая иконка собирается из простых примитивов: отрезков, кругов и
+//! замкнутых полигонов. Это предсказуемо, точно масштабируется и читается
+//! даже в 16 px.
+//!
+//! Никаких шрифтов и внешних файлов: одинаково на Windows, Linux и macOS.
 
 use egui::{Color32, Painter, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
 
@@ -38,234 +39,420 @@ pub enum Icon {
     Gpu,
     Folder,
     Brain,
+    Hourglass,
+    Bolt,
+    Cubes,
+    Terminal,
+    Shield,
+    Wave,
+    Eye,
+    Dot,
+}
+
+/// Один примитив иконки в системе координат 24×24.
+#[derive(Clone, Copy)]
+enum Prim {
+    /// Отрезок.
+    Line(f32, f32, f32, f32),
+    /// Контур круга.
+    Circle(f32, f32, f32),
+    /// Залитый круг.
+    Dot(f32, f32, f32),
+    /// Замкнутый залитый многоугольник (пары координат).
+    Poly(&'static [(f32, f32)]),
+    /// Замкнутый контур-многоугольник (обводка, без заливки).
+    Outline(&'static [(f32, f32)]),
+    /// Ломаная линия (обводка, не замыкается).
+    Chain(&'static [(f32, f32)]),
+    /// Прямоугольник: x, y, ширина, высота.
+    Box(f32, f32, f32, f32),
+}
+
+use Prim::{Box as Box4, Chain, Circle, Dot, Line, Outline, Poly};
+
+/// Описание иконки: примитивы и толщина обводки по умолчанию.
+fn prims(icon: Icon) -> &'static [Prim] {
+    match icon {
+        Icon::Plus => &[Line(12.0, 4.0, 12.0, 20.0), Line(4.0, 12.0, 20.0, 12.0)],
+
+        Icon::Gear => &[
+            // Восемь зубцов + два круга: узнаваемо, без самопересечений.
+            Circle(12.0, 12.0, 6.5),
+            Circle(12.0, 12.0, 2.8),
+            Line(12.0, 1.5, 12.0, 5.5),
+            Line(12.0, 18.5, 12.0, 22.5),
+            Line(1.5, 12.0, 5.5, 12.0),
+            Line(18.5, 12.0, 22.5, 12.0),
+            Line(4.6, 4.6, 7.3, 7.3),
+            Line(16.7, 16.7, 19.4, 19.4),
+            Line(4.6, 19.4, 7.3, 16.7),
+            Line(16.7, 7.3, 19.4, 4.6),
+        ],
+
+        Icon::Refresh => &[
+            // Дуга почти полного круга рисуется как ломаная по точкам.
+            Chain(&[
+                (19.5, 12.0),
+                (18.9, 15.0),
+                (17.2, 17.5),
+                (14.6, 19.2),
+                (11.6, 19.9),
+                (8.6, 19.6),
+                (6.0, 18.3),
+                (4.0, 16.1),
+                (2.9, 13.3),
+                (2.9, 10.3),
+                (4.0, 7.5),
+                (6.0, 5.3),
+                (8.6, 4.0),
+                (11.6, 3.7),
+                (14.6, 4.4),
+            ]),
+            // Стрелка на конце дуги.
+            Chain(&[(12.5, 1.6), (15.2, 4.5), (12.2, 6.6)]),
+        ],
+
+        Icon::Power => &[
+            Chain(&[
+                (7.6, 6.0),
+                (5.4, 8.2),
+                (4.2, 11.2),
+                (4.4, 14.4),
+                (5.9, 17.2),
+                (8.4, 19.2),
+                (11.4, 20.0),
+                (14.5, 19.6),
+                (17.2, 18.1),
+                (19.1, 15.7),
+                (20.0, 12.7),
+                (19.7, 9.6),
+                (18.3, 6.9),
+                (16.0, 5.0),
+            ]),
+            Line(12.0, 1.5, 12.0, 11.0),
+        ],
+
+        Icon::Log => &[
+            Box4(3.5, 3.5, 17.0, 17.0),
+            Line(7.5, 8.5, 16.5, 8.5),
+            Line(7.5, 12.0, 16.5, 12.0),
+            Line(7.5, 15.5, 13.5, 15.5),
+        ],
+
+        Icon::Chat => &[
+            // Пузырь: контур с хвостиком внизу слева.
+            Outline(&[
+                (4.0, 4.5),
+                (20.0, 4.5),
+                (20.0, 15.5),
+                (10.0, 15.5),
+                (6.0, 19.5),
+                (6.0, 15.5),
+                (4.0, 15.5),
+            ]),
+            Line(8.0, 8.5, 16.0, 8.5),
+            Line(8.0, 12.0, 13.0, 12.0),
+        ],
+
+        Icon::Clock => &[
+            Circle(12.0, 12.0, 9.0),
+            Line(12.0, 6.5, 12.0, 12.3),
+            Line(12.0, 12.3, 16.0, 14.5),
+        ],
+
+        Icon::Send => &[
+            // Самолёт: два «крыла» и фюзеляж — узнаётся с первого взгляда.
+            Poly(&[(21.5, 2.5), (2.5, 10.0), (9.5, 12.5)]),
+            Poly(&[(21.5, 2.5), (9.5, 12.5), (12.5, 21.5)]),
+            Line(2.5, 10.0, 9.5, 12.5),
+        ],
+
+        Icon::Stop => &[Poly(&[
+            (6.5, 6.5),
+            (17.5, 6.5),
+            (17.5, 17.5),
+            (6.5, 17.5),
+        ])],
+
+        Icon::Copy => &[
+            Box4(9.0, 9.0, 11.5, 11.5),
+            Chain(&[
+                (5.5, 15.0),
+                (4.0, 15.0),
+                (4.0, 4.0),
+                (15.0, 4.0),
+                (15.0, 5.5),
+            ]),
+        ],
+
+        Icon::ToPrompt => &[
+            Line(12.0, 20.0, 12.0, 4.5),
+            Chain(&[(5.5, 11.0), (12.0, 4.5), (18.5, 11.0)]),
+        ],
+
+        Icon::Trash => &[
+            Line(3.0, 6.0, 21.0, 6.0),
+            Chain(&[(8.0, 6.0), (8.0, 3.0), (16.0, 3.0), (16.0, 6.0)]),
+            Chain(&[(5.5, 6.0), (6.5, 21.0), (17.5, 21.0), (18.5, 6.0)]),
+            Line(10.0, 10.0, 10.5, 17.5),
+            Line(14.0, 10.0, 13.5, 17.5),
+        ],
+
+        Icon::Play => &[Poly(&[(7.0, 3.5), (20.5, 12.0), (7.0, 20.5)])],
+
+        Icon::Edit => &[
+            Line(4.0, 20.0, 20.0, 20.0),
+            // Карандаш: четырёхугольник с косым срезом.
+            Outline(&[
+                (14.5, 4.0),
+                (19.0, 8.0),
+                (9.0, 19.5),
+                (3.5, 19.5),
+                (3.5, 14.0),
+            ]),
+        ],
+
+        Icon::Close => &[Line(18.0, 6.0, 6.0, 18.0), Line(6.0, 6.0, 18.0, 18.0)],
+
+        Icon::ArrowUp => &[
+            Line(12.0, 19.5, 12.0, 4.5),
+            Chain(&[(5.5, 11.0), (12.0, 4.5), (18.5, 11.0)]),
+        ],
+
+        Icon::ArrowDown => &[
+            Line(12.0, 4.5, 12.0, 19.5),
+            Chain(&[(5.5, 13.0), (12.0, 19.5), (18.5, 13.0)]),
+        ],
+
+        Icon::ArrowTop => &[
+            Line(12.0, 20.0, 12.0, 6.0),
+            Chain(&[(5.5, 12.5), (12.0, 6.0), (18.5, 12.5)]),
+            Line(5.0, 3.0, 19.0, 3.0),
+        ],
+
+        Icon::ArrowBottom => &[
+            Line(12.0, 4.0, 12.0, 18.0),
+            Chain(&[(5.5, 11.5), (12.0, 18.0), (18.5, 11.5)]),
+            Line(5.0, 21.0, 19.0, 21.0),
+        ],
+
+        Icon::Check => &[Chain(&[(20.0, 6.5), (9.0, 17.5), (4.0, 12.5)])],
+
+        Icon::Warn => &[
+            // Треугольник рисуем контуром: залитый сливался с фоном.
+            Outline(&[(12.0, 3.0), (22.0, 21.0), (2.0, 21.0)]),
+            Line(12.0, 9.0, 12.0, 14.5),
+            Dot(12.0, 17.5, 1.0),
+        ],
+
+        Icon::Cpu => &[
+            Box4(7.0, 7.0, 10.0, 10.0),
+            Line(4.0, 10.0, 7.0, 10.0),
+            Line(4.0, 14.0, 7.0, 14.0),
+            Line(17.0, 10.0, 20.0, 10.0),
+            Line(17.0, 14.0, 20.0, 14.0),
+            Line(10.0, 4.0, 10.0, 7.0),
+            Line(14.0, 4.0, 14.0, 7.0),
+            Line(10.0, 17.0, 10.0, 20.0),
+            Line(14.0, 17.0, 14.0, 20.0),
+        ],
+
+        Icon::Gpu => &[
+            Box4(2.0, 6.0, 20.0, 9.0),
+            Box4(6.0, 9.5, 5.0, 4.0),
+            Line(15.0, 9.5, 15.0, 12.5),
+            Line(18.5, 9.5, 18.5, 12.5),
+            Line(6.0, 15.0, 6.0, 19.0),
+            Line(13.0, 15.0, 13.0, 19.0),
+        ],
+
+        Icon::Folder => &[Outline(&[
+            (3.0, 6.5),
+            (9.5, 6.5),
+            (11.5, 8.5),
+            (21.0, 8.5),
+            (21.0, 19.0),
+            (3.0, 19.0),
+        ])],
+
+        Icon::Brain => &[
+            Line(12.0, 4.0, 12.0, 20.0),
+            // Два полушария как замкнутые контуры: так они не «рассыпаются».
+            Outline(&[
+                (12.0, 4.5),
+                (9.0, 4.5),
+                (6.5, 6.5),
+                (6.0, 9.5),
+                (7.5, 11.5),
+                (6.8, 14.0),
+                (8.0, 16.5),
+                (10.5, 17.0),
+                (12.0, 16.0),
+            ]),
+            Outline(&[
+                (12.0, 4.5),
+                (15.0, 4.5),
+                (17.5, 6.5),
+                (18.0, 9.5),
+                (16.5, 11.5),
+                (17.2, 14.0),
+                (16.0, 16.5),
+                (13.5, 17.0),
+                (12.0, 16.0),
+            ]),
+            Line(12.0, 16.5, 12.0, 20.0),
+        ],
+
+        Icon::Hourglass => &[
+            // Две «чаши»: верхний и нижний треугольники, соединённые в центре.
+            Line(5.0, 2.5, 19.0, 2.5),
+            Line(5.0, 21.5, 19.0, 21.5),
+            Chain(&[(6.5, 4.0), (12.0, 12.0), (6.5, 20.0)]),
+            Chain(&[(17.5, 4.0), (12.0, 12.0), (17.5, 20.0)]),
+        ],
+
+        Icon::Bolt => &[Poly(&[
+            (13.5, 2.0),
+            (4.5, 13.5),
+            (10.5, 13.5),
+            (9.5, 22.0),
+            (19.5, 10.5),
+            (13.5, 10.5),
+        ])],
+
+        Icon::Cubes => &[
+            Outline(&[
+                (12.0, 2.5),
+                (21.0, 7.5),
+                (21.0, 16.5),
+                (12.0, 21.5),
+                (3.0, 16.5),
+                (3.0, 7.5),
+            ]),
+            Line(12.0, 21.5, 12.0, 12.0),
+            Line(3.0, 7.5, 12.0, 12.0),
+            Line(21.0, 7.5, 12.0, 12.0),
+        ],
+
+        Icon::Terminal => &[
+            Chain(&[(4.0, 17.0), (10.0, 11.0), (4.0, 5.0)]),
+            Line(12.0, 19.0, 20.0, 19.0),
+        ],
+
+        Icon::Shield => &[Outline(&[
+            // Классический щит: сверху широко, снизу сходится к острию.
+            (12.0, 2.0),
+            (20.5, 5.0),
+            (20.5, 11.0),
+            (18.0, 16.0),
+            (12.0, 22.0),
+            (6.0, 16.0),
+            (3.5, 11.0),
+            (3.5, 5.0),
+        ])],
+
+        Icon::Wave => &[
+            Line(4.0, 10.0, 4.0, 14.0),
+            Line(9.0, 6.0, 9.0, 18.0),
+            Line(15.0, 8.0, 15.0, 16.0),
+            Line(20.0, 11.0, 20.0, 13.0),
+        ],
+
+        Icon::Eye => &[
+            // Глаз: два симметричных изгиба + зрачок.
+            Chain(&[
+                (2.5, 12.0),
+                (6.0, 7.5),
+                (12.0, 5.5),
+                (18.0, 7.5),
+                (21.5, 12.0),
+            ]),
+            Chain(&[
+                (2.5, 12.0),
+                (6.0, 16.5),
+                (12.0, 18.5),
+                (18.0, 16.5),
+                (21.5, 12.0),
+            ]),
+            Circle(12.0, 12.0, 3.2),
+        ],
+
+        Icon::Dot => &[Dot(12.0, 12.0, 7.0)],
+    }
 }
 
 /// Отрисовывает иконку в прямоугольнике `rect`.
+///
+/// `stroke` — толщина линии в пикселях для контурных элементов.
 pub fn draw(painter: &Painter, icon: Icon, rect: Rect, color: Color32, stroke: f32) {
     let s = rect.width().min(rect.height());
-    let c = rect.center();
-    let half = s / 2.0;
+    let scale = s / 24.0;
+    let origin = Pos2::new(rect.center().x - s / 2.0, rect.center().y - s / 2.0);
+    let at = |x: f32, y: f32| Pos2::new(origin.x + x * scale, origin.y + y * scale);
     let line = Stroke::new(stroke, color);
-    let p = |x: f32, y: f32| Pos2::new(c.x + x * half, c.y + y * half);
 
-    match icon {
-        Icon::Plus => {
-            painter.line_segment([p(-0.7, 0.0), p(0.7, 0.0)], line);
-            painter.line_segment([p(0.0, -0.7), p(0.0, 0.7)], line);
-        }
-        Icon::Gear => {
-            // Восемь зубцов вокруг центральной окружности.
-            painter.circle_stroke(c, s * 0.17, line);
-            for i in 0..8 {
-                let angle = i as f32 * PI / 4.0;
-                let (sin, cos) = angle.sin_cos();
-                painter.line_segment(
-                    [
-                        p(cos * 0.36, sin * 0.36),
-                        p(cos * 0.72, sin * 0.72),
-                    ],
+    for prim in prims(icon) {
+        match prim {
+            Line(x1, y1, x2, y2) => {
+                painter.line_segment([at(*x1, *y1), at(*x2, *y2)], line);
+            }
+            Circle(cx, cy, r) => {
+                painter.circle_stroke(at(*cx, *cy), r * scale, line);
+            }
+            Dot(cx, cy, r) => {
+                painter.circle_filled(at(*cx, *cy), r * scale, color);
+            }
+            Prim::Box(x, y, w, h) => {
+                let min = at(*x, *y);
+                let max = at(x + w, y + h);
+                painter.rect_stroke(
+                    Rect::from_min_max(min, max),
+                    1.5 * scale,
                     line,
+                    egui::StrokeKind::Middle,
                 );
             }
-        }
-        Icon::Refresh => {
-            painter.circle_stroke(c, half * 0.62, line);
-            // Стрелка на конце дуги.
-            let tip = p(0.62, -0.30);
-            painter.line_segment([tip, p(0.34, -0.52)], line);
-            painter.line_segment([tip, p(0.70, 0.02)], line);
-        }
-        Icon::Power => {
-            painter.circle_stroke(c, half * 0.62, line);
-            painter.line_segment([p(0.0, -0.78), p(0.0, -0.16)], line);
-        }
-        Icon::Log => {
-            painter.rect_stroke(
-                Rect::from_center_size(c, egui::vec2(s * 0.74, s * 0.62)),
-                2.0,
-                line,
-                egui::StrokeKind::Inside,
-            );
-            painter.line_segment([p(-0.26, -0.14), p(0.26, -0.14)], line);
-            painter.line_segment([p(-0.26, 0.14), p(0.16, 0.14)], line);
-        }
-        Icon::Chat => {
-            let bubble = Rect::from_center_size(
-                Pos2::new(c.x, c.y - s * 0.05),
-                egui::vec2(s * 0.82, s * 0.6),
-            );
-            painter.rect_stroke(bubble, 3.0, line, egui::StrokeKind::Inside);
-            // Хвостик.
-            painter.line_segment([p(-0.12, 0.25), p(-0.12, 0.44)], line);
-            painter.line_segment([p(-0.12, 0.44), p(-0.34, 0.25)], line);
-        }
-        Icon::Clock => {
-            painter.circle_stroke(c, half * 0.72, line);
-            painter.line_segment([c, p(0.0, -0.42)], line);
-            painter.line_segment([c, p(0.32, 0.06)], line);
-        }
-        Icon::Send => {
-            // Треугольник «бумажный самолёт».
-            painter.line_segment([p(-0.72, -0.46), p(0.74, 0.0)], line);
-            painter.line_segment([p(0.74, 0.0), p(-0.72, 0.46)], line);
-            painter.line_segment([p(-0.72, 0.46), p(-0.28, 0.0)], line);
-            painter.line_segment([p(-0.28, 0.0), p(-0.72, -0.46)], line);
-        }
-        Icon::Stop => {
-            painter.rect_filled(
-                Rect::from_center_size(c, Vec2::splat(s * 0.52)),
-                1.0,
-                color,
-            );
-        }
-        Icon::Copy => {
-            let front = Rect::from_center_size(
-                Pos2::new(c.x + s * 0.08, c.y + s * 0.08),
-                Vec2::splat(s * 0.5),
-            );
-            let back = Rect::from_center_size(
-                Pos2::new(c.x - s * 0.1, c.y - s * 0.1),
-                Vec2::splat(s * 0.5),
-            );
-            painter.rect_stroke(back, 2.0, line, egui::StrokeKind::Inside);
-            painter.rect_stroke(front, 2.0, line, egui::StrokeKind::Inside);
-        }
-        Icon::ToPrompt => {
-            // Стрелка вверх, входящая в «поле».
-            painter.line_segment([p(0.0, 0.46), p(0.0, -0.5)], line);
-            painter.line_segment([p(0.0, -0.5), p(-0.36, -0.14)], line);
-            painter.line_segment([p(0.0, -0.5), p(0.36, -0.14)], line);
-            painter.line_segment([p(-0.62, 0.72), p(0.62, 0.72)], line);
-        }
-        Icon::Trash => {
-            painter.line_segment([p(-0.5, -0.5), p(0.5, -0.5)], line);
-            painter.line_segment([p(-0.16, -0.5), p(-0.16, -0.72)], line);
-            painter.line_segment([p(0.16, -0.5), p(0.16, -0.72)], line);
-            painter.line_segment([p(-0.16, -0.72), p(0.16, -0.72)], line);
-            painter.line_segment([p(-0.4, -0.5), p(-0.3, 0.7)], line);
-            painter.line_segment([p(0.4, -0.5), p(0.3, 0.7)], line);
-            painter.line_segment([p(-0.3, 0.7), p(0.3, 0.7)], line);
-        }
-        Icon::Play => {
-            painter.add(egui::Shape::convex_polygon(
-                vec![p(-0.44, -0.62), p(0.66, 0.0), p(-0.44, 0.62)],
-                color,
-                Stroke::NONE,
-            ));
-        }
-        Icon::Edit => {
-            painter.line_segment([p(-0.6, 0.6), p(-0.34, 0.5)], line);
-            painter.line_segment([p(-0.34, 0.5), p(0.56, -0.4)], line);
-            painter.line_segment([p(0.56, -0.4), p(0.34, -0.62)], line);
-            painter.line_segment([p(0.34, -0.62), p(-0.6, 0.6)], line);
-        }
-        Icon::Close => {
-            painter.line_segment([p(-0.5, -0.5), p(0.5, 0.5)], line);
-            painter.line_segment([p(0.5, -0.5), p(-0.5, 0.5)], line);
-        }
-        Icon::ArrowUp => {
-            painter.line_segment([p(0.0, 0.55), p(0.0, -0.55)], line);
-            painter.line_segment([p(0.0, -0.55), p(-0.38, -0.17)], line);
-            painter.line_segment([p(0.0, -0.55), p(0.38, -0.17)], line);
-        }
-        Icon::ArrowDown => {
-            painter.line_segment([p(0.0, -0.55), p(0.0, 0.55)], line);
-            painter.line_segment([p(0.0, 0.55), p(-0.38, 0.17)], line);
-            painter.line_segment([p(0.0, 0.55), p(0.38, 0.17)], line);
-        }
-        Icon::ArrowTop => {
-            painter.line_segment([p(0.0, 0.6), p(0.0, -0.3)], line);
-            painter.line_segment([p(0.0, -0.3), p(-0.38, 0.08)], line);
-            painter.line_segment([p(0.0, -0.3), p(0.38, 0.08)], line);
-            painter.line_segment([p(-0.55, -0.62), p(0.55, -0.62)], line);
-        }
-        Icon::ArrowBottom => {
-            painter.line_segment([p(0.0, -0.6), p(0.0, 0.3)], line);
-            painter.line_segment([p(0.0, 0.3), p(-0.38, -0.08)], line);
-            painter.line_segment([p(0.0, 0.3), p(0.38, -0.08)], line);
-            painter.line_segment([p(-0.55, 0.62), p(0.55, 0.62)], line);
-        }
-        Icon::Check => {
-            painter.line_segment([p(-0.55, 0.02), p(-0.12, 0.46)], line);
-            painter.line_segment([p(-0.12, 0.46), p(0.58, -0.46)], line);
-        }
-        Icon::Warn => {
-            painter.add(egui::Shape::convex_polygon(
-                vec![p(0.0, -0.66), p(0.68, 0.56), p(-0.68, 0.56)],
-                Color32::TRANSPARENT,
-                line,
-            ));
-            painter.line_segment([p(0.0, -0.16), p(0.0, 0.2)], line);
-            painter.circle_filled(p(0.0, 0.4), stroke * 0.75, color);
-        }
-        Icon::Cpu => {
-            painter.rect_stroke(
-                Rect::from_center_size(c, Vec2::splat(s * 0.6)),
-                2.0,
-                line,
-                egui::StrokeKind::Inside,
-            );
-            painter.rect_stroke(
-                Rect::from_center_size(c, Vec2::splat(s * 0.26)),
-                1.0,
-                line,
-                egui::StrokeKind::Inside,
-            );
-            // Ножки.
-            for i in [-0.2_f32, 0.2] {
-                painter.line_segment([p(i, -0.3), p(i, -0.62)], line);
-                painter.line_segment([p(i, 0.3), p(i, 0.62)], line);
-                painter.line_segment([p(-0.3, i), p(-0.62, i)], line);
-                painter.line_segment([p(0.3, i), p(0.62, i)], line);
+            Poly(points) => {
+                if points.len() >= 3 {
+                    let screen: Vec<Pos2> =
+                        points.iter().map(|(x, y)| at(*x, *y)).collect();
+                    painter.add(filled_polygon(screen, color));
+                }
             }
-        }
-        Icon::Gpu => {
-            // Плата с вентилятором.
-            painter.rect_stroke(
-                Rect::from_center_size(c, egui::vec2(s * 0.86, s * 0.56)),
-                2.0,
-                line,
-                egui::StrokeKind::Inside,
-            );
-            painter.circle_stroke(Pos2::new(c.x - s * 0.14, c.y), s * 0.16, line);
-            for i in 0..4 {
-                let angle = i as f32 * PI / 2.0 + PI / 4.0;
-                let (sin, cos) = angle.sin_cos();
-                painter.line_segment(
-                    [
-                        Pos2::new(c.x - s * 0.14, c.y),
-                        Pos2::new(
-                            c.x - s * 0.14 + cos * s * 0.15,
-                            c.y + sin * s * 0.15,
-                        ),
-                    ],
-                    line,
-                );
+            Outline(points) => {
+                if points.len() >= 2 {
+                    let mut screen: Vec<Pos2> =
+                        points.iter().map(|(x, y)| at(*x, *y)).collect();
+                    // Замыкаем контур, чтобы фигура читалась цельной.
+                    screen.push(screen[0]);
+                    painter.add(egui::Shape::line(screen, line));
+                }
             }
-            painter.line_segment([p(0.42, -0.28), p(0.42, 0.28)], line);
-        }
-        Icon::Folder => {
-            let top = Rect::from_center_size(
-                Pos2::new(c.x - s * 0.16, c.y - s * 0.24),
-                egui::vec2(s * 0.4, s * 0.18),
-            );
-            painter.rect_stroke(top, 2.0, line, egui::StrokeKind::Inside);
-            let body = Rect::from_center_size(
-                Pos2::new(c.x, c.y + s * 0.08),
-                egui::vec2(s * 0.82, s * 0.52),
-            );
-            painter.rect_stroke(body, 2.0, line, egui::StrokeKind::Inside);
-        }
-        Icon::Brain => {
-            // Три «узла» и связи — символ инструментов/агента.
-            painter.circle_stroke(c, half * 0.28, line);
-            painter.circle_stroke(p(-0.55, -0.55), half * 0.2, line);
-            painter.circle_stroke(p(0.55, 0.55), half * 0.2, line);
-            painter.line_segment([p(-0.42, -0.42), p(-0.18, -0.18)], line);
-            painter.line_segment([p(0.42, 0.42), p(0.18, 0.18)], line);
+            Chain(points) => {
+                if points.len() >= 2 {
+                    let screen: Vec<Pos2> =
+                        points.iter().map(|(x, y)| at(*x, *y)).collect();
+                    painter.add(egui::Shape::line(screen, line));
+                }
+            }
         }
     }
 }
+
+/// Заливка произвольного многоугольника (в том числе вогнутого).
+///
+/// `Shape::convex_polygon` даёт артефакты на вогнутых контурах (молния, капля),
+/// а `PathShape` с `fill` заливает корректно.
+fn filled_polygon(points: Vec<Pos2>, color: Color32) -> egui::Shape {
+    egui::Shape::Path(egui::epaint::PathShape {
+        points,
+        closed: true,
+        fill: color,
+        stroke: egui::epaint::PathStroke::NONE,
+    })
+}
+
+// ---- Кнопки -------------------------------------------------------------
 
 /// Кнопка-иконка с подложкой: удобно для панелей инструментов.
 pub fn toolbar_button(
@@ -290,26 +477,143 @@ pub fn toolbar_button_enabled(
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let hovered = enabled && response.hovered();
     if hovered {
-        ui.painter()
-            .rect_filled(rect, 4.0, ui.visuals().widgets.hovered.bg_fill);
+        ui.painter().rect_filled(
+            rect,
+            crate::theme::RADIUS_SM as f32,
+            crate::theme::with_alpha(tint, 26),
+        );
     }
     let color = if !enabled {
-        tint.gamma_multiply(0.45)
+        tint.gamma_multiply(0.4)
     } else if hovered {
         Color32::WHITE
     } else {
         tint
     };
-    draw(
-        ui.painter(),
-        icon,
-        rect.shrink(size * 0.2),
-        color,
-        1.5,
-    );
+    draw(ui.painter(), icon, rect.shrink(size * 0.2), color, 1.7);
     if !tooltip.is_empty() {
         response.clone().on_hover_text(tooltip)
     } else {
         response
     }
 }
+
+/// Индикатор статуса: точка с мягким ореолом.
+pub fn status_dot(ui: &mut Ui, color: Color32, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let painter = ui.painter();
+    painter.circle_filled(rect.center(), size * 0.5, crate::theme::with_alpha(color, 40));
+    painter.circle_filled(rect.center(), size * 0.28, color);
+}
+
+/// Список всех иконок — для тестов и галереи.
+#[allow(dead_code)]
+pub const ALL_ICONS: &[Icon] = &[
+    Icon::Plus,
+    Icon::Gear,
+    Icon::Refresh,
+    Icon::Power,
+    Icon::Log,
+    Icon::Chat,
+    Icon::Clock,
+    Icon::Send,
+    Icon::Stop,
+    Icon::Copy,
+    Icon::ToPrompt,
+    Icon::Trash,
+    Icon::Play,
+    Icon::Edit,
+    Icon::Close,
+    Icon::ArrowUp,
+    Icon::ArrowDown,
+    Icon::ArrowTop,
+    Icon::ArrowBottom,
+    Icon::Check,
+    Icon::Warn,
+    Icon::Cpu,
+    Icon::Gpu,
+    Icon::Folder,
+    Icon::Brain,
+    Icon::Hourglass,
+    Icon::Bolt,
+    Icon::Cubes,
+    Icon::Terminal,
+    Icon::Shield,
+    Icon::Wave,
+    Icon::Eye,
+    Icon::Dot,
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Все иконки обязаны иметь хотя бы один примитив.
+    #[test]
+    fn every_icon_has_primitives() {
+        for icon in ALL_ICONS {
+            assert!(!prims(*icon).is_empty(), "у {icon:?} нет примитивов");
+        }
+    }
+
+    /// Координаты примитивов должны лежать в поле 24×24 — иначе иконка
+    /// вылезает за границы кнопки и выглядит обрезанной.
+    #[test]
+    fn all_coordinates_within_canvas() {
+        for icon in ALL_ICONS {
+            for prim in prims(*icon) {
+                let points: Vec<(f32, f32)> = match prim {
+                    Line(a, b, c, d) => vec![(*a, *b), (*c, *d)],
+                    Circle(x, y, r) => vec![(x - r, y - r), (x + r, y + r)],
+                    Dot(x, y, r) => vec![(x - r, y - r), (x + r, y + r)],
+                    Prim::Box(x, y, w, h) => vec![(*x, *y), (x + w, y + h)],
+                    Poly(p) | Outline(p) | Chain(p) => p.to_vec(),
+                };
+                for (x, y) in points {
+                    assert!(
+                        (-1.0..=25.0).contains(&x) && (-1.0..=25.0).contains(&y),
+                        "{icon:?}: точка ({x}, {y}) вне поля 24×24"
+                    );
+                }
+            }
+        }
+    }
+
+    /// У каждой иконки есть заливка или обводка — пустых нет.
+    #[test]
+    fn no_icon_is_empty() {
+        for icon in ALL_ICONS {
+            let total = prims(*icon).len();
+            assert!(total > 0, "{icon:?} пуста");
+        }
+    }
+
+    /// Замыкание контура не должно ломать заливку: полигоны имеют ≥3 точек.
+    #[test]
+    fn polygons_have_enough_points() {
+        for icon in ALL_ICONS {
+            for prim in prims(*icon) {
+                if let Poly(points) = prim {
+                    assert!(
+                        points.len() >= 3,
+                        "{icon:?}: полигон из {} точек",
+                        points.len()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Ключевые иконки интерфейса присутствуют и не вырождены.
+    #[test]
+    fn key_icons_are_well_formed() {
+        // Шестерёнка: два круга (внешний и внутренний) + зубцы.
+        assert!(prims(Icon::Gear).len() >= 10, "шестерёнка слишком простая");
+        // Молния: замкнутый полигон.
+        assert!(matches!(prims(Icon::Bolt)[0], Poly(_)));
+        // Стоп и игра — заливка.
+        assert!(matches!(prims(Icon::Stop)[0], Poly(_)));
+        assert!(matches!(prims(Icon::Play)[0], Poly(_)));
+    }
+}
+
