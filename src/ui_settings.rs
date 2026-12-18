@@ -780,7 +780,7 @@ fn data_tab(app: &mut SoloApp, ui: &mut egui::Ui) {
 fn about_tab(app: &mut SoloApp, ui: &mut egui::Ui) {
     ui.label(RichText::new("Solo").size(22.0).strong().color(TEXT));
     ui.label(
-        RichText::new(env!("CARGO_PKG_VERSION"))
+        RichText::new(format!("v{} · стабильный релиз", env!("CARGO_PKG_VERSION")))
             .size(12.0)
             .monospace()
             .color(MUTED),

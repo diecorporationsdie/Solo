@@ -134,8 +134,8 @@ pub struct ToolOutput {
 pub struct ToolRegistry {
     pub specs: Vec<ToolSpec>,
     pub dir: PathBuf,
-    /// Корень приложения: граница «песочницы» для всех чтений.
-    pub root: PathBuf,
+    /// Два корня: homespace приложения и workspace проекта.
+    pub roots: crate::workspace::Roots,
 }
 
 impl ToolRegistry {
@@ -146,8 +146,27 @@ impl ToolRegistry {
         Self {
             specs,
             dir,
-            root: paths.root.clone(),
+            roots: crate::workspace::Roots::homespace_only(paths.root.clone()),
         }
+    }
+
+    /// Загружает реестр с заданным workspace проекта.
+    #[allow(dead_code)]
+    pub fn load_with_workspace(paths: &Paths, workspace: Option<PathBuf>) -> Self {
+        let mut registry = Self::load(paths);
+        registry.set_workspace(workspace);
+        registry
+    }
+
+    /// Меняет workspace на время запроса. `None` — только homespace.
+    pub fn set_workspace(&mut self, workspace: Option<PathBuf>) {
+        self.roots = crate::workspace::Roots::new(self.roots.homespace.clone(), workspace);
+    }
+
+    /// Есть ли заданный workspace проекта.
+    #[allow(dead_code)]
+    pub fn has_workspace(&self) -> bool {
+        self.roots.has_workspace()
     }
 
     /// Перечитывает спецификации с диска.
@@ -271,35 +290,36 @@ impl ToolRegistry {
 
     /// Корень песочницы; пустой `root` заменяем текущей директорией.
     fn registry_root(&self) -> PathBuf {
-        if self.root.as_os_str().is_empty() {
+        let configured = self.roots.homespace.clone();
+        if configured.as_os_str().is_empty() {
             std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
         } else {
-            self.root.clone()
+            configured
         }
     }
 
-    /// Канонизированный корень приложения.
+    /// Канонизированный корень резолва: workspace, если задан, иначе homespace.
     fn resolved_root(&self) -> PathBuf {
-        canonical_or_self(&self.registry_root())
+        if self.roots.has_workspace() {
+            canonical_or_self(self.roots.resolve_root())
+        } else {
+            canonical_or_self(&self.registry_root())
+        }
     }
 
-    /// Приводит пользовательский путь к существующему пути внутри корня.
+    /// Приводит путь к существующему пути внутри активного корня.
+    ///
+    /// Если задан workspace — граница это он; иначе homespace приложения.
     fn resolve_in_root(&self, raw: &str) -> Result<PathBuf, String> {
-        let root = self.resolved_root();
-        let trimmed = raw.trim();
-        let candidate = if trimmed.is_empty() || trimmed == "." {
-            root.clone()
-        } else if Path::new(trimmed).is_absolute() {
-            PathBuf::from(trimmed)
+        // Пустой homespace (dev/тесты) подменяем текущей директорией.
+        if self.roots.homespace.as_os_str().is_empty() {
+            let roots = crate::workspace::Roots::new(
+                self.registry_root(),
+                self.roots.workspace.clone(),
+            );
+            roots.resolve(raw)
         } else {
-            root.join(trimmed)
-        };
-        let resolved = std::fs::canonicalize(&candidate)
-            .map_err(|err| format!("путь `{raw}` недоступен: {err}"))?;
-        if is_within_root(&root, &resolved) {
-            Ok(resolved)
-        } else {
-            Err(FORBIDDEN_PATH.to_string())
+            self.roots.resolve(raw)
         }
     }
 
@@ -560,7 +580,12 @@ impl ToolRegistry {
         }
 
         let mut header = format!(
-            "Дерево {} (глубина {depth}):\n",
+            "Дерево {} {} (глубина {depth}):\n",
+            if self.roots.has_workspace() {
+                "workspace"
+            } else {
+                "homespace"
+            },
             display_path(&root, &base)
         );
         if truncated {
@@ -1569,7 +1594,7 @@ mod tests {
         ToolRegistry {
             specs,
             dir: PathBuf::new(),
-            root: manifest_dir(),
+            roots: crate::workspace::Roots::homespace_only(manifest_dir()),
         }
     }
 
@@ -2166,5 +2191,127 @@ TOOL: read_file {"path": "src/main.rs"}
         assert!(out.content.contains("src"), "видим папку src");
         assert!(out.content.contains("Cargo.toml"), "видим файл проекта");
         assert!(out.content.contains("Дерево"), "есть заголовок");
+    }
+    /// Реестр с заданным workspace — как при работе в сессии проекта.
+    fn registry_with_workspace(work: PathBuf) -> ToolRegistry {
+        let mut registry = registry(builtin_specs());
+        registry.set_workspace(Some(work));
+        registry
+    }
+
+    #[tokio::test]
+    async fn tree_resolves_relative_to_workspace() {
+        let home = temp_dir("tree-home");
+        let work = temp_dir("tree-work");
+        std::fs::create_dir_all(work.join("app")).expect("app");
+        std::fs::write(work.join("app").join("main.rs"), b"fn main() {}").expect("файл");
+        std::fs::create_dir_all(home.join("app")).expect("home app");
+        std::fs::write(home.join("app").join("other.rs"), b"x").expect("файл");
+
+        let mut registry = registry_with_workspace(work.clone());
+        // homespace тоже задаём, чтобы границы были честными.
+        registry.roots.homespace = home.clone();
+
+        let output = registry
+            .execute(&ToolCall {
+                name: "tree".to_string(),
+                arguments: serde_json::json!({ "path": ".", "depth": 2 }),
+            })
+            .await;
+        assert!(output.ok, "{}", output.content);
+        // Видим файл из workspace и не видим файл из homespace.
+        assert!(output.content.contains("main.rs"), "{}", output.content);
+        assert!(!output.content.contains("other.rs"), "{}", output.content);
+        assert!(output.content.contains("workspace"), "{}", output.content);
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[tokio::test]
+    async fn tree_uses_homespace_without_workspace() {
+        let home = temp_dir("tree-home2");
+        std::fs::create_dir_all(home.join("src")).expect("src");
+        std::fs::write(home.join("src").join("lib.rs"), b"x").expect("файл");
+
+        let mut registry = registry(builtin_specs());
+        registry.roots.homespace = home.clone();
+
+        let output = registry
+            .execute(&ToolCall {
+                name: "tree".to_string(),
+                arguments: serde_json::json!({ "path": ".", "depth": 2 }),
+            })
+            .await;
+        assert!(output.ok, "{}", output.content);
+        assert!(output.content.contains("lib.rs"), "{}", output.content);
+        assert!(output.content.contains("homespace"), "{}", output.content);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn tree_rejects_escape_from_workspace() {
+        let home = temp_dir("tree-home3");
+        let work = temp_dir("tree-work3");
+        std::fs::write(home.join("secret.rs"), b"x").expect("секрет");
+
+        let mut registry = registry_with_workspace(work.clone());
+        registry.roots.homespace = home.clone();
+
+        let output = registry
+            .execute(&ToolCall {
+                name: "tree".to_string(),
+                arguments: serde_json::json!({ "path": ".." }),
+            })
+            .await;
+        assert!(!output.ok, "выход за workspace должен быть отклонён");
+        assert!(
+            output.content.contains("workspace"),
+            "сообщение понятное: {}",
+            output.content
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[tokio::test]
+    async fn read_file_respects_workspace_boundary() {
+        let home = temp_dir("rf-home");
+        let work = temp_dir("rf-work");
+        std::fs::write(work.join("inside.txt"), b"inside").expect("внутри");
+        std::fs::write(home.join("outside.txt"), b"outside").expect("снаружи");
+
+        let mut registry = registry_with_workspace(work.clone());
+        registry.roots.homespace = home.clone();
+
+        let inside = registry
+            .execute(&ToolCall {
+                name: "read_file".to_string(),
+                arguments: serde_json::json!({ "path": "inside.txt" }),
+            })
+            .await;
+        assert!(inside.ok, "{}", inside.content);
+        assert!(inside.content.contains("inside"));
+
+        // Тот же файл из homespace недоступен: workspace — граница.
+        let outside = registry
+            .execute(&ToolCall {
+                name: "read_file".to_string(),
+                arguments: serde_json::json!({
+                    "path": home.join("outside.txt").to_string_lossy()
+                }),
+            })
+            .await;
+        assert!(!outside.ok, "чтение за пределы workspace запрещено");
+        assert!(
+            outside.content.contains("workspace"),
+            "{}",
+            outside.content
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&work);
     }
 }

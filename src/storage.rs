@@ -86,6 +86,12 @@ pub struct Chat {
     /// Пометка чата, закреплённого за задачей планировщика.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    /// Сессия, которой принадлежит чат. Пусто — чат без сессии (старые файлы).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
+    /// Откуда взята стартовая сводка: имя чата-источника (для пометки в UI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_from: Option<String>,
 }
 
 impl Chat {
@@ -99,6 +105,8 @@ impl Chat {
             updated: now,
             agent: String::new(),
             task_id: None,
+            session_id: String::new(),
+            recovered_from: None,
         }
     }
 
@@ -146,6 +154,10 @@ pub struct ChatSummary {
     pub messages: usize,
     pub size: u64,
     pub task_id: Option<String>,
+    /// Сессия чата (пусто у старых файлов до миграции).
+    pub session_id: String,
+    /// Имя чата-источника сжатого контекста.
+    pub recovered_from: Option<String>,
 }
 
 pub fn now_unix() -> i64 {
@@ -615,6 +627,8 @@ pub fn scan_index(paths: &Paths) -> Vec<ChatSummary> {
                 messages: chat.messages.len(),
                 size,
                 task_id: chat.task_id.clone(),
+                session_id: chat.session_id.clone(),
+                recovered_from: chat.recovered_from.clone(),
             });
         }
     }

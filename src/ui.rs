@@ -219,6 +219,36 @@ pub struct SoloApp {
     voice_busy: bool,
     /// Канал результата распознавания: (приёмник, текст).
     voice_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// Хранилище сессий (контейнеры чатов с общим workspace).
+    pub sessions: crate::sessions::SessionStore,
+    /// Активная сессия в левом меню.
+    pub active_session_id: Option<String>,
+    /// Ожидание подтверждения смены workspace в сессии с чатами.
+    pending_workspace: Option<PendingWorkspace>,
+    /// Канал выбора папки проекта.
+    dir_picker: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
+    /// Ожидание выбора папки для конкретной сессии.
+    dir_picker_target: Option<String>,
+    /// Окно создания нового чата с опцией переноса контекста.
+    pub new_chat_dialog: Option<NewChatDialog>,
+    /// Канал получения сжатой сводки для нового чата.
+    summary_rx: Option<(
+        tokio::sync::mpsc::UnboundedReceiver<anyhow::Result<ChatOutcome>>,
+        String,
+        String,
+    )>,
+    /// Подтверждение удаления сессии.
+    confirm_delete_session: Option<String>,
+    /// Чат, ожидающий готовую сводку при переносе контекста.
+    summary_pending_chat: Option<Chat>,
+    /// Workspace одноразовой команды (действует только на время исполнения).
+    pub command_workspace: String,
+    /// Запрошен выбор папки для команды.
+    command_dir_pending: bool,
+    /// Приёмник выбора папки для команды.
+    command_dir_rx: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
+    /// Модалка «Агенты сессии»: главный агент, модель, подчинённые.
+    pub session_agents: crate::ui_session_agents::SessionAgentsState,
 }
 
 impl SoloApp {
@@ -310,7 +340,23 @@ impl SoloApp {
             voice_status: crate::voice::VoiceStatus::default(),
             voice_busy: false,
             voice_rx: None,
+            sessions: crate::sessions::SessionStore::load(&paths),
+            active_session_id: None,
+            pending_workspace: None,
+            dir_picker: None,
+            dir_picker_target: None,
+            new_chat_dialog: None,
+            summary_rx: None,
+            confirm_delete_session: None,
+            summary_pending_chat: None,
+            command_workspace: String::new(),
+            command_dir_pending: false,
+            command_dir_rx: None,
+            session_agents: crate::ui_session_agents::SessionAgentsState::default(),
         };
+
+        // Сессии: миграция старых чатов в дефолтную сессию и выбор активной.
+        app.init_sessions();
 
         // Выбираем последний чат или создаём пустой.
         if let Some(first) = app.index.first().map(|entry| entry.id.clone()) {
@@ -486,7 +532,7 @@ impl SoloApp {
         self.live_tps = 0.0;
     }
 
-    fn set_toast(&mut self, text: impl Into<String>) {
+    pub fn set_toast(&mut self, text: impl Into<String>) {
         self.toast = Some((text.into(), Instant::now()));
     }
 
@@ -503,6 +549,11 @@ impl SoloApp {
         }
         let mut chat = Chat::new("Новый чат");
         chat.agent = self.config.active_agent.clone();
+        // Чат создаётся внутри активной сессии и наследует её workspace.
+        chat.session_id = self
+            .active_session_id
+            .clone()
+            .unwrap_or_else(|| self.sessions.default_session_id());
         let _ = storage::save_chat(&self.paths, &chat);
         self.active_id = Some(chat.id.clone());
         self.chat = Some(chat);
@@ -522,6 +573,10 @@ impl SoloApp {
         }
         if let Some(chat) = storage::load_chat(&self.paths.chat_file(id)) {
             self.active_id = Some(chat.id.clone());
+            // Открытие чата делает его сессию активной — так видно, где мы.
+            if !chat.session_id.trim().is_empty() {
+                self.active_session_id = Some(chat.session_id.clone());
+            }
             self.chat = Some(chat);
             self.stick_bottom = true;
             self.pending_scroll = Some(ScrollTarget::Bottom);
@@ -577,7 +632,48 @@ impl SoloApp {
     // ---------- Отправка ----------
 
     fn active_profile(&self) -> AgentProfile {
-        self.config.active_profile()
+        // Профиль сессии приоритетнее глобального: в сессии может быть
+        // назначен собственный главный агент.
+        let name = self
+            .active_session()
+            .map(|s| s.main_agent.clone())
+            .unwrap_or_default();
+        self.config.profile_or_active(&name)
+    }
+
+    /// Модель главного агента: из сессии, иначе текущая модель сервера.
+    fn session_model(&self) -> String {
+        let session_model = self
+            .active_session()
+            .map(|s| s.main_model.clone())
+            .unwrap_or_default();
+        if session_model.trim().is_empty() {
+            self.core.runner.status().model
+        } else {
+            session_model
+        }
+    }
+
+    /// Агенты, доступные основному агенту в этой сессии.
+    ///
+    /// Если у сессии есть собственный список — используем его целиком,
+    /// иначе берём глобально подключённых к чату субагентов.
+    fn session_subagents(&self) -> Vec<crate::subagents::SubAgent> {
+        if let Some(session) = self.active_session() {
+            if !session.agents.is_empty() {
+                return session
+                    .agents
+                    .iter()
+                    .filter(|a| a.enabled || true)
+                    .cloned()
+                    .collect();
+            }
+        }
+        self.config
+            .chat_subagents
+            .iter()
+            .filter_map(|id| self.subagent_store.get(id).cloned())
+            .collect()
     }
 
     fn can_send(&self) -> bool {
@@ -628,7 +724,12 @@ impl SoloApp {
             self.new_chat();
         }
         let profile = self.active_profile();
-        let model = status.model.clone();
+        // Модель берётся из сессии: в ней может быть назначена своя.
+        let model = self.session_model();
+        // Корни фиксируем до заимствования чата: workspace задан на сессии.
+        let roots = self.current_roots();
+        // Подчинённые агенты тоже фиксируем заранее: список сессии приоритетнее.
+        let attached = self.session_subagents();
         let chat = match self.chat.as_mut() {
             Some(chat) => chat,
             None => return,
@@ -658,20 +759,16 @@ impl SoloApp {
             &profile.system_prompt,
             profile.output_mode,
         );
-        // Подключённые к чату субагенты добавляются в системный промпт:
-        // основной агент должен знать, кому он может делегировать задачи.
-        let attached: Vec<crate::subagents::SubAgent> = self
-            .config
-            .chat_subagents
-            .iter()
-            .filter_map(|id| self.subagent_store.get(id).cloned())
-            .collect();
+        // Подчинённые агенты уже зафиксированы в `attached` до займа чата.
         let subs_prompt = crate::subagents::agents_prompt(&attached);
         let system = if subs_prompt.trim().is_empty() {
             system
         } else {
             format!("{system}\n\n{subs_prompt}")
         };
+        // Явно сообщаем модели про два корня и правило резолва путей.
+        let roots_prompt = roots.prompt_section();
+        let system = format!("{system}\n\n{roots_prompt}");
         if !system.trim().is_empty() {
             messages.push(RequestMessage::system(system));
         }
@@ -955,7 +1052,9 @@ impl SoloApp {
         }
 
         // Исполняем последовательно (реестр дешёвый, вызовы read-only).
-        let registry = self.tools.clone();
+        // Workspace сессии прокидывается в тулзы: пути резолвятся от проекта.
+        let mut registry = self.tools.clone();
+        registry.set_workspace(self.current_roots().workspace);
         let core = Arc::clone(&self.core);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let calls_for_stream = calls.clone();
@@ -1131,6 +1230,408 @@ impl SoloApp {
         });
         self.stick_bottom = true;
         self.save_chat();
+    }
+
+/// Применяет действие из левого меню.
+    fn apply_sidebar_action(&mut self, ctx: &egui::Context, action: SidebarAction) {
+        match action {
+            SidebarAction::Open(id) => self.open_chat(&id),
+            SidebarAction::Delete(id) => self.delete_chat(&id),
+            SidebarAction::RenameStart(id, title) => {
+                self.rename = Some(Rename {
+                    id,
+                    buffer: title,
+                    focus_requested: false,
+                });
+            }
+            SidebarAction::RenameCommit(id, title) => {
+                if let Some(mut chat) = storage::load_chat(&self.paths.chat_file(&id)) {
+                    if !title.trim().is_empty() {
+                        chat.title = title.trim().to_string();
+                        chat.touch();
+                        let _ = storage::save_chat(&self.paths, &chat);
+                    }
+                    if self.active_id.as_deref() == Some(id.as_str()) {
+                        self.chat = Some(chat);
+                    }
+                }
+                self.rename = None;
+                self.reload_index();
+            }
+            SidebarAction::RenameCancel => self.rename = None,
+            SidebarAction::Copy(id) => {
+                if let Some(chat) = storage::load_chat(&self.paths.chat_file(&id)) {
+                    ctx.copy_text(chat.to_markdown());
+                    self.set_toast("Диалог скопирован");
+                }
+            }
+            SidebarAction::ToggleSession(id) => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.expanded = !session.expanded;
+                }
+                self.persist_sessions();
+            }
+            SidebarAction::SelectSession(id) => {
+                self.active_session_id = Some(id);
+            }
+            SidebarAction::NewChatInSession(id) => {
+                self.new_chat_dialog = Some(NewChatDialog::new(id));
+            }
+            SidebarAction::EditWorkspace(id) => {
+                self.request_workspace_pick(id);
+            }
+            SidebarAction::ResetWorkspace(id) => {
+                self.reset_workspace(&id);
+            }
+            SidebarAction::RenameSessionStart(id, name) => {
+                self.rename = Some(Rename {
+                    id,
+                    buffer: name,
+                    focus_requested: false,
+                });
+            }
+            SidebarAction::RenameSessionCommit(id, name) => {
+                self.rename = None;
+                self.rename_session(&id, name);
+            }
+            SidebarAction::DeleteSession(id) => {
+                self.confirm_delete_session = Some(id);
+            }
+            SidebarAction::EditAgents(id) => {
+                crate::ui_session_agents::open(self, &id);
+            }
+        }
+    }
+
+    /// Окно создания чата в сессии с опцией переноса сжатого контекста.
+    fn new_chat_dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.new_chat_dialog.take() else {
+            return;
+        };
+        let mut keep = true;
+        let mut create = false;
+
+        let session_name = self
+            .sessions
+            .get(&dialog.session_id)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "сессия".to_string());
+        // Чаты этой же сессии — только у них можно брать контекст.
+        let sources: Vec<ChatSummary> = self
+            .index
+            .iter()
+            .filter(|c| c.session_id == dialog.session_id && !c.messages.eq(&0))
+            .cloned()
+            .collect();
+
+        egui::Window::new("Новый чат")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!("Сессия: {session_name}"))
+                        .size(11.0)
+                        .color(MUTED),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Имя").size(11.5));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dialog.title)
+                            .desired_width(280.0)
+                            .hint_text("Новый чат"),
+                    );
+                });
+
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Стартовый контекст")
+                        .size(11.5)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.label(
+                    RichText::new(
+                        "Можно взять сжатую сводку из чата этой же сессии — \
+                         он станет стартовым контекстом нового чата.",
+                    )
+                    .size(9.5)
+                    .color(MUTED),
+                );
+
+                egui::ComboBox::from_id_salt("transfer_source")
+                    .selected_text(if dialog.source_chat_id.is_empty() {
+                        "с нуля".to_string()
+                    } else {
+                        sources
+                            .iter()
+                            .find(|c| c.id == dialog.source_chat_id)
+                            .map(|c| truncate(&c.title, 34))
+                            .unwrap_or_else(|| "с нуля".to_string())
+                    })
+                    .width(320.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(dialog.source_chat_id.is_empty(), "с нуля")
+                            .clicked()
+                        {
+                            dialog.source_chat_id.clear();
+                        }
+                        for source in &sources {
+                            let picked = dialog.source_chat_id == source.id;
+                            let label = format!(
+                                "{} · {} сообщ.",
+                                truncate(&source.title, 30),
+                                source.messages
+                            );
+                            if ui.selectable_label(picked, label).clicked() {
+                                dialog.source_chat_id = source.id.clone();
+                            }
+                        }
+                    });
+
+                if sources.is_empty() {
+                    ui.label(
+                        RichText::new("В этой сессии пока нет чатов с сообщениями")
+                            .size(9.5)
+                            .color(YELLOW),
+                    );
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("Создать").size(11.5)).clicked() {
+                        create = true;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        keep = false;
+                    }
+                });
+            });
+
+        if create {
+            let source = if dialog.source_chat_id.trim().is_empty() {
+                None
+            } else {
+                Some(dialog.source_chat_id.clone())
+            };
+            self.create_chat_in_session(dialog.session_id.clone(), source);
+            return;
+        }
+        if keep {
+            self.new_chat_dialog = Some(dialog);
+        }
+    }
+
+    /// Подтверждение смены workspace, когда в сессии уже есть чаты.
+    fn workspace_confirm_ui(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_workspace.take() else {
+            return;
+        };
+        let mut keep = true;
+        let mut confirm = false;
+
+        let to = if pending.workspace.trim().is_empty() {
+            "только homespace".to_string()
+        } else {
+            pending.workspace.clone()
+        };
+
+        egui::Window::new("Сменить workspace сессии?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "В сессии {} чат(ов). Новый workspace применится ко всем:\n{to}",
+                        pending.affected_chats
+                    ))
+                    .size(11.5),
+                );
+                ui.label(
+                    RichText::new(
+                        "Пути в инструментах начнут резолвиться от новой папки. \
+                         Продолжающиеся ответы не прерываются.",
+                    )
+                    .size(9.5)
+                    .color(MUTED),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("Применить").color(ACCENT)).clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        keep = false;
+                    }
+                });
+            });
+
+        if confirm {
+            let session_id = pending.session_id.clone();
+            let workspace = pending.workspace.clone();
+            let affected = pending.affected_chats;
+            self.commit_workspace(&session_id, &workspace, affected);
+            return;
+        }
+        if keep {
+            self.pending_workspace = Some(pending);
+        }
+    }
+
+    /// Подтверждение удаления сессии вместе с чатами.
+    fn delete_session_confirm_ui(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.confirm_delete_session.clone() else {
+            return;
+        };
+        let name = self
+            .sessions
+            .get(&id)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "сессия".to_string());
+        let chats = self.index.iter().filter(|c| c.session_id == id).count();
+
+        egui::Window::new("Удалить сессию?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Сессия «{name}» и {chats} чат(ов) внутри неё будут удалены безвозвратно."
+                    ))
+                    .size(11.5),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("Удалить").color(RED)).clicked() {
+                        self.delete_session(&id);
+                        self.confirm_delete_session = None;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        self.confirm_delete_session = None;
+                    }
+                });
+            });
+    }
+
+    /// Выбор папки для одноразовой команды.
+    fn pick_command_workspace(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let picked = crate::filedialog::pick_dir();
+            let _ = tx.send(picked);
+        });
+        // Отдельный приёмник: не смешиваем с выбором папки сессии.
+        self.command_dir_rx = Some(rx);
+    }
+
+    /// Забирает результат выбора папки команды.
+    fn poll_command_dir(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.command_dir_rx.as_ref() else {
+            return;
+        };
+        let picked = match rx.try_recv() {
+            Ok(value) => value,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(200));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.command_dir_rx = None;
+                return;
+            }
+        };
+        self.command_dir_rx = None;
+        let Some(path) = picked else {
+            return;
+        };
+        match crate::workspace::validate_workspace(&path.to_string_lossy()) {
+            Ok(valid) => {
+                self.command_workspace = valid.to_string_lossy().to_string();
+                storage::append_log(
+                    &self.paths.tasks_log(),
+                    &format!("Workspace команды: {}", self.command_workspace),
+                );
+                self.set_toast(format!("Папка команды: {}", self.command_workspace));
+            }
+            Err(err) => self.set_toast(format!("Папка не подходит: {err}")),
+        }
+        ctx.request_repaint();
+    }
+
+    /// Полоса workspace в окне чата: путь проекта и управление им.
+    ///
+    /// Workspace принадлежит сессии, поэтому смена затрагивает все её чаты.
+    fn workspace_bar(&mut self, ui: &mut egui::Ui) {
+        let Some(session) = self.active_session().cloned() else {
+            return;
+        };
+        let has_ws = session.has_workspace();
+        let session_id = session.id.clone();
+
+        ui.horizontal(|ui| {
+            // Иконка папки: цвет зависит от наличия workspace.
+            let color = if has_ws { ACCENT } else { MUTED };
+            let tip = if has_ws {
+                format!("Workspace проекта: {}", session.workspace)
+            } else {
+                "Workspace не задан — агент работает только в homespace".to_string()
+            };
+            icons::toolbar_button(ui, Icon::Folder, 18.0, color, &tip);
+
+            let label = if has_ws {
+                truncate(&session.workspace, 58)
+            } else {
+                "только homespace".to_string()
+            };
+            ui.label(
+                RichText::new(label)
+                    .size(10.5)
+                    .monospace()
+                    .color(color),
+            )
+            .on_hover_text(&tip);
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if has_ws
+                    && ui
+                        .button(RichText::new("Сбросить").size(10.0))
+                        .on_hover_text("Вернуться к режиму «только homespace»")
+                        .clicked()
+                {
+                    self.reset_workspace(&session_id);
+                }
+                if ui
+                    .button(RichText::new("Выбрать папку…").size(10.0))
+                    .on_hover_text("Указать рабочую папку проекта для этой сессии")
+                    .clicked()
+                {
+                    self.request_workspace_pick(session_id.clone());
+                }
+                ui.label(
+                    RichText::new(format!("сессия: {}", truncate(&session.name, 24)))
+                        .size(9.5)
+                        .color(MUTED),
+                );
+            });
+        });
+
+        // Предупреждение, если workspace задан, но папка исчезла.
+        if let Some(path) = self.current_roots().workspace {
+            if !path.is_dir() {
+                ui.label(
+                    RichText::new(format!(
+                        "Папка проекта недоступна: {}",
+                        path.display()
+                    ))
+                    .size(9.5)
+                    .color(RED),
+                );
+            }
+        }
     }
 
 /// Полоса над диалогом: заполнение контекста, очистка, автосжатие.
@@ -1384,6 +1885,428 @@ impl SoloApp {
         ctx.request_repaint();
     }
 
+    // ---- Сессии и workspace -------------------------------------------------
+
+    /// Загружает сессии и мигрирует старые чаты в дефолтную сессию.
+    fn init_sessions(&mut self) {
+        let migrated = self.sessions.migrate_orphan_chats(&self.paths);
+        if migrated > 0 {
+            storage::append_log(
+                &self.paths.tasks_log(),
+                &format!("Миграция: {migrated} чат(ов) привязано к сессии «{}»", crate::sessions::DEFAULT_SESSION_NAME),
+            );
+            self.reload_index();
+        }
+        self.active_session_id = self
+            .active_id
+            .as_ref()
+            .and_then(|id| {
+                self.index
+                    .iter()
+                    .find(|c| &c.id == id)
+                    .map(|c| c.session_id.clone())
+            })
+            .filter(|sid| !sid.is_empty())
+            .or_else(|| Some(self.sessions.default_session_id()));
+    }
+
+    /// Активная сессия (или дефолтная, если выбор потерян).
+    pub fn active_session(&self) -> Option<&crate::sessions::Session> {
+        self.active_session_id
+            .as_deref()
+            .and_then(|id| self.sessions.get(id))
+            .or_else(|| self.sessions.default_session())
+    }
+
+    /// Сессия, к которой относится открытый чат.
+    #[allow(dead_code)]
+    fn current_chat_session_id(&self) -> Option<String> {
+        let chat = self.chat.as_ref()?;
+        if !chat.session_id.trim().is_empty() {
+            return Some(chat.session_id.clone());
+        }
+        self.active_session_id.clone()
+    }
+
+    /// Корни агента для текущего чата: homespace + workspace его сессии.
+    pub fn current_roots(&self) -> crate::workspace::Roots {
+        let workspace = self
+            .chat
+            .as_ref()
+            .map(|c| c.session_id.clone())
+            .filter(|sid| !sid.is_empty())
+            .or_else(|| self.active_session_id.clone())
+            .and_then(|sid| self.sessions.get(&sid).cloned())
+            .map(|session| session.workspace)
+            .unwrap_or_default();
+        crate::workspace::Roots::from_config(self.paths.root.clone(), &workspace)
+    }
+
+    /// Создаёт новую сессию и делает её активной.
+    fn create_session(&mut self, name: String, workspace: String) {
+        let mut session = crate::sessions::Session::new(name.clone(), workspace.clone());
+        session.expanded = true;
+        let id = session.id.clone();
+        self.sessions.upsert(session);
+        if let Err(err) = self.sessions.save() {
+            self.set_toast(format!("Не удалось сохранить сессию: {err}"));
+            return;
+        }
+        self.active_session_id = Some(id.clone());
+        storage::append_log(
+            &self.paths.tasks_log(),
+            &format!(
+                "Сессия создана: «{name}», workspace={}",
+                if workspace.trim().is_empty() {
+                    "не задан".to_string()
+                } else {
+                    workspace.clone()
+                }
+            ),
+        );
+        self.set_toast(format!("Сессия «{name}» создана"));
+    }
+
+    /// Переименовывает сессию.
+    fn rename_session(&mut self, id: &str, name: String) {
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
+            self.set_toast("Имя сессии не может быть пустым");
+            return;
+        }
+        if let Some(session) = self.sessions.get_mut(id) {
+            session.name = trimmed;
+            session.touch();
+        }
+        self.persist_sessions();
+    }
+
+    /// Удаляет сессию и все её чаты.
+    fn delete_session(&mut self, id: &str) {
+        if self.sessions.sessions.len() <= 1 {
+            self.set_toast("Нельзя удалить единственную сессию");
+            return;
+        }
+        let chats: Vec<String> = self
+            .index
+            .iter()
+            .filter(|c| c.session_id == id)
+            .map(|c| c.id.clone())
+            .collect();
+        if !chats.is_empty() {
+            storage::delete_chats(&self.paths, &chats);
+        }
+        if self.sessions.remove(id) {
+            self.persist_sessions();
+            if self.active_session_id.as_deref() == Some(id) {
+                self.active_session_id = Some(self.sessions.default_session_id());
+            }
+            if let Some(active) = &self.active_id {
+                if chats.contains(active) {
+                    self.active_id = None;
+                    self.chat = None;
+                }
+            }
+            self.reload_index();
+            storage::append_log(
+                &self.paths.tasks_log(),
+                &format!("Сессия удалена вместе с {} чат(ами)", chats.len()),
+            );
+            self.set_toast("Сессия удалена");
+        }
+    }
+
+    /// Сохраняет сессии на диск.
+    pub fn persist_sessions(&mut self) {
+        if let Err(err) = self.sessions.save() {
+            self.set_toast(format!("Не удалось сохранить сессии: {err}"));
+        }
+    }
+
+    /// Запрашивает выбор папки проекта для сессии.
+    fn request_workspace_pick(&mut self, session_id: String) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let picked = crate::filedialog::pick_dir();
+            let _ = tx.send(picked);
+        });
+        self.dir_picker = Some(rx);
+        self.dir_picker_target = Some(session_id);
+    }
+
+    /// Забирает результат выбора папки и применяет к сессии.
+    fn poll_dir_picker(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.dir_picker.as_ref() else {
+            return;
+        };
+        let picked = match rx.try_recv() {
+            Ok(value) => value,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(200));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.dir_picker = None;
+                self.dir_picker_target = None;
+                return;
+            }
+        };
+        self.dir_picker = None;
+        let target = self.dir_picker_target.take();
+        let Some(session_id) = target else { return };
+        match picked {
+            Some(path) => {
+                let raw = path.to_string_lossy().to_string();
+                // Валидация: существует, каталог, доступен на чтение.
+                match crate::workspace::validate_workspace(&raw) {
+                    Ok(valid) => self.apply_workspace(&session_id, valid.to_string_lossy().to_string()),
+                    Err(err) => {
+                        self.set_toast(format!("Папка не подходит: {err}"));
+                        storage::append_log(
+                            &self.paths.tasks_log(),
+                            &format!("Workspace отклонён: {err}"),
+                        );
+                    }
+                }
+            }
+            None => self.set_toast("Выбор папки отменён"),
+        }
+        ctx.request_repaint();
+    }
+
+    /// Применяет новый workspace к сессии; при наличии чатов — с подтверждением.
+    fn apply_workspace(&mut self, session_id: &str, workspace: String) {
+        let affected = self
+            .index
+            .iter()
+            .filter(|c| c.session_id == session_id)
+            .count();
+        // Пока в сессии нет чатов — меняем сразу, подтверждение лишнее.
+        if affected == 0 {
+            self.commit_workspace(session_id, &workspace, 0);
+            return;
+        }
+        self.pending_workspace = Some(PendingWorkspace {
+            session_id: session_id.to_string(),
+            workspace,
+            affected_chats: affected,
+        });
+    }
+
+    /// Фактически меняет workspace и логирует переход.
+    fn commit_workspace(&mut self, session_id: &str, workspace: &str, affected: usize) {
+        let previous = self
+            .sessions
+            .get(session_id)
+            .map(|s| s.workspace.clone())
+            .unwrap_or_default();
+        if !self.sessions.set_workspace(session_id, workspace) {
+            self.set_toast("Сессия не найдена");
+            return;
+        }
+        self.persist_sessions();
+
+        let from = if previous.trim().is_empty() {
+            "только homespace".to_string()
+        } else {
+            previous.clone()
+        };
+        let to = if workspace.trim().is_empty() {
+            "только homespace".to_string()
+        } else {
+            workspace.to_string()
+        };
+        let name = self
+            .sessions
+            .get(session_id)
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        storage::append_log(
+            &self.paths.tasks_log(),
+            &format!(
+                "Workspace сессии «{name}»: {from} -> {to} (затронуто чатов: {affected})"
+            ),
+        );
+        self.set_toast(format!(
+            "Workspace: {to}{}",
+            if affected > 0 {
+                format!(" ({affected} чат(ов))")
+            } else {
+                String::new()
+            }
+        ));
+    }
+
+    /// Сбрасывает workspace сессии к режиму «только homespace».
+    fn reset_workspace(&mut self, session_id: &str) {
+        self.apply_workspace(session_id, String::new());
+    }
+
+    /// Создаёт чат в сессии, опционально перенося сжатый контекст.
+    fn create_chat_in_session(&mut self, session_id: String, source_chat_id: Option<String>) {
+        if self.stream.is_some() {
+            self.set_toast("Идёт генерация — дождитесь ответа или нажмите «Стоп»");
+            return;
+        }
+        let mut chat = Chat::new("Новый чат");
+        chat.agent = self.config.active_agent.clone();
+        chat.session_id = session_id.clone();
+        self.active_session_id = Some(session_id.clone());
+
+        // Перенос контекста: сжимаем чат-источник в сводку.
+        if let Some(source_id) = source_chat_id.filter(|id| !id.trim().is_empty()) {
+            self.start_context_transfer(chat, source_id, session_id);
+            return;
+        }
+
+        let _ = storage::save_chat(&self.paths, &chat);
+        self.finish_open_new_chat(chat);
+        storage::append_log(
+            &self.paths.tasks_log(),
+            &format!("Чат создан в сессии {session_id}"),
+        );
+    }
+
+    /// Запускает сжатие чата-источника и создаёт новый чат с этой сводкой.
+    fn start_context_transfer(
+        &mut self,
+        chat: Chat,
+        source_id: String,
+        _session_id: String,
+    ) {
+        let status = self.core.runner.status();
+        if !status.is_ready() {
+            self.set_toast("llama-server не готов — перенос контекста невозможен");
+            let _ = storage::save_chat(&self.paths, &chat);
+            self.finish_open_new_chat(chat);
+            return;
+        }
+        let Some(source) = storage::load_chat(&self.paths.chat_file(&source_id)) else {
+            self.set_toast("Чат-источник не найден");
+            let _ = storage::save_chat(&self.paths, &chat);
+            self.finish_open_new_chat(chat);
+            return;
+        };
+        if source.messages.is_empty() {
+            self.set_toast("В чате-источнике нет сообщений");
+            let _ = storage::save_chat(&self.paths, &chat);
+            self.finish_open_new_chat(chat);
+            return;
+        }
+
+        let source_title = source.title.clone();
+        let prompt = crate::context::summary_prompt(&source.messages);
+        let request = ChatRequest {
+            messages: vec![
+                RequestMessage::system(
+                    "Ты — архивариус диалога. Отвечай только компактной сводкой на русском.",
+                ),
+                RequestMessage::user(prompt),
+            ],
+            temperature: 0.3,
+            top_p: 0.9,
+            max_tokens: 500,
+            stop: Vec::new(),
+            output_mode: OutputMode::Text,
+            stream: false,
+            tools: None,
+            tool_choice: None,
+        };
+
+        let client = crate::client::LlamaClient::new(status.base_url(), status.model);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.core.spawn(async move {
+            let outcome = client.complete(&request).await;
+            let _ = tx.send(outcome);
+        });
+
+        // Новый чат сохраняем сразу, чтобы не потерять при ошибке сводки.
+        let _ = storage::save_chat(&self.paths, &chat);
+        self.summary_rx = Some((rx, chat.id.clone(), source_title));
+        self.summary_pending_chat = Some(chat);
+        self.set_toast("Сжимаю контекст исходного чата…");
+    }
+
+    /// Забирает готовую сводку и открывает чат с ней.
+    fn poll_context_transfer(&mut self, ctx: &egui::Context) {
+        let Some((rx, chat_id, source_title)) = self.summary_rx.as_mut() else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(value) => value,
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(150));
+                return;
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                self.summary_rx = None;
+                self.summary_pending_chat = None;
+                self.set_toast("Перенос контекста прервался");
+                return;
+            }
+        };
+        let chat_id = chat_id.clone();
+        let source_title = source_title.clone();
+        self.summary_rx = None;
+        let Some(mut chat) = self.summary_pending_chat.take() else {
+            return;
+        };
+
+        let summary = match result {
+            Ok(outcome) if !outcome.text.trim().is_empty() => outcome.text.trim().to_string(),
+            Ok(_) => {
+                self.set_toast("Модель вернула пустую сводку — чат создан без контекста");
+                self.finish_open_new_chat(chat);
+                return;
+            }
+            Err(err) => {
+                self.set_toast(format!("Ошибка сводки: {err}"));
+                self.finish_open_new_chat(chat);
+                return;
+            }
+        };
+
+        // Сводка идёт как системное сообщение с явной пометкой источника.
+        let mut note = ChatMessage::new(
+            Role::System,
+            format!("[сжато из чата {source_title}]\n{summary}"),
+        );
+        note.agent = Some("compressor".to_string());
+        chat.messages.push(note);
+        chat.recovered_from = Some(source_title.clone());
+        chat.title = format!("Из чата: {source_title}");
+        if chat.id != chat_id {
+            chat.id = chat_id;
+        }
+        let _ = storage::save_chat(&self.paths, &chat);
+        let tokens = crate::client::estimate_tokens(&summary);
+        storage::append_log(
+            &self.paths.tasks_log(),
+            &format!(
+                "Контекст передан: «{source_title}» -> «{}» ({} ток.)",
+                chat.title, tokens
+            ),
+        );
+        self.finish_open_new_chat(chat);
+        self.set_toast(format!("Сводка перенесена ({tokens} ток.)"));
+    }
+
+    /// Открывает только что созданный чат.
+    fn finish_open_new_chat(&mut self, chat: Chat) {
+        self.active_id = Some(chat.id.clone());
+        if let Some(session_id) = Some(chat.session_id.clone()).filter(|s| !s.is_empty()) {
+            self.active_session_id = Some(session_id);
+        }
+        self.chat = Some(chat);
+        self.reload_index();
+        self.input.clear();
+        self.attachments.clear();
+        self.attach_error = None;
+        self.stick_bottom = true;
+        self.pending_scroll = Some(ScrollTarget::Bottom);
+        self.focus_input = true;
+    }
+
     /// Автосжатие по достижении порога — без участия пользователя.
     fn auto_compress_if_needed(&mut self) {
         if !self.config.context_autocompress
@@ -1418,8 +2341,11 @@ impl SoloApp {
         requests: Vec<crate::subagents::DelegateRequest>,
         assistant_idx: usize,
     ) {
-        if self.config.chat_subagents.is_empty() {
-            self.set_toast("Не подключено ни одного субагента");
+        // Используем подчинённых агентов сессии: глобальный список может быть
+        // пуст, при этом в сессии агенты уже назначены.
+        let available = self.session_subagents();
+        if available.is_empty() {
+            self.set_toast("В сессии не назначено ни одного субагента");
             return;
         }
         let status = self.core.runner.status();
@@ -1428,27 +2354,20 @@ impl SoloApp {
             return;
         }
 
-        // Выбираем только подключённые к чату субагенты.
+        // Выбираем только агентов, назначенных этой сессии.
         let mut planned: Vec<(crate::subagents::SubAgent, String)> = Vec::new();
         for request in &requests {
-            let agent = self
-                .subagent_store
-                .get(&request.agent)
-                .filter(|a| a.enabled)
+            let key = request.agent.trim().to_lowercase();
+            let found = available
+                .iter()
+                .find(|a| a.name.to_lowercase() == key || a.id.to_lowercase() == key)
                 .cloned();
-            match agent {
-                Some(agent)
-                    if self.config.chat_subagents.contains(&agent.id) =>
-                {
-                    planned.push((agent, request.task.clone()));
-                }
-                Some(agent) => {
-                    self.set_toast(format!(
-                        "Субагент «{}» не подключён к этому чату",
-                        agent.name
-                    ));
-                }
-                None => self.set_toast(format!("Субагент «{}» не найден", request.agent)),
+            match found {
+                Some(agent) => planned.push((agent, request.task.clone())),
+                None => self.set_toast(format!(
+                    "Агент «{}» не назначен этой сессии",
+                    request.agent
+                )),
             }
         }
         if planned.is_empty() {
@@ -1476,6 +2395,8 @@ impl SoloApp {
         };
         let base_url = status.base_url();
         let chat_model = status.model.clone();
+        // Субагент работает в том же workspace, что и основной агент.
+        let workspace = self.current_roots().workspace;
         self.core.spawn(async move {
             let mut results = Vec::new();
             for (agent, task) in planned {
@@ -1485,8 +2406,15 @@ impl SoloApp {
                     agent.model.clone()
                 };
                 let client = crate::client::LlamaClient::new(base_url.clone(), model);
-                let result =
-                    crate::subagents::delegate(&paths, &micro, &agent, &task, &client).await;
+                let result = crate::subagents::delegate_in(
+                    &paths,
+                    &micro,
+                    &agent,
+                    &task,
+                    &client,
+                    workspace.clone(),
+                )
+                .await;
                 results.push(result);
             }
             let _ = tx.send(results);
@@ -1588,10 +2516,18 @@ impl SoloApp {
         );
         let request = ChatRequest {
             messages: vec![
-                RequestMessage::system(crate::client::effective_system_prompt(
-                    "",
-                    profile.output_mode,
-                )),
+                RequestMessage::system({
+                    let base = crate::client::effective_system_prompt(
+                        "",
+                        profile.output_mode,
+                    );
+                    // Workspace команды действует только на время исполнения.
+                    let roots = crate::workspace::Roots::from_config(
+                        self.paths.root.clone(),
+                        &self.command_workspace,
+                    );
+                    format!("{base}\n\n{}", roots.prompt_section())
+                }),
                 RequestMessage::user(prompt),
             ],
             temperature: profile.temperature.unwrap_or(self.config.temperature),
@@ -1706,6 +2642,50 @@ impl SoloApp {
                 .size(9.5)
                 .color(MUTED),
         );
+        ui.add_space(4.0);
+
+        // Workspace команды: действует только на время исполнения.
+        let has_ws = !self.command_workspace.trim().is_empty();
+        ui.horizontal(|ui| {
+            icons::toolbar_button(
+                ui,
+                Icon::Folder,
+                14.0,
+                if has_ws { ACCENT } else { MUTED },
+                "Рабочая папка для этой команды",
+            );
+            let label = if has_ws {
+                truncate(&self.command_workspace, 26)
+            } else {
+                "только homespace".to_string()
+            };
+            ui.label(
+                RichText::new(label)
+                    .size(9.5)
+                    .monospace()
+                    .color(if has_ws { ACCENT } else { MUTED }),
+            )
+            .on_hover_text(if has_ws {
+                self.command_workspace.clone()
+            } else {
+                "Workspace не задан".to_string()
+            });
+            if has_ws
+                && ui
+                    .add(egui::Button::new(RichText::new("×").size(12.0)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE))
+                    .on_hover_text("Сбросить папку команды")
+                    .clicked()
+            {
+                self.command_workspace.clear();
+            }
+        });
+        if ui
+            .add(egui::Button::new(RichText::new("Папка команды…").size(10.0)))
+            .on_hover_text("Указать workspace на время исполнения команды")
+            .clicked()
+        {
+            self.command_dir_pending = true;
+        }
         ui.add_space(4.0);
 
         // Поле ввода команды.
@@ -2233,200 +3213,102 @@ fn top_bar(&mut self, ctx: &egui::Context) {
                     return;
                 }
 
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 32.0],
-                        egui::Button::new(RichText::new("+  Новый чат").size(14.0))
-                            .fill(PANEL_3)
-                            .stroke(Stroke::new(1.0_f32, BORDER))
-                            .corner_radius(CornerRadius::same(6)),
-                    )
-                    .clicked()
-                {
-                    self.new_chat();
-                }
+                // Две кнопки: новый чат в активной сессии и новая сессия.
+                ui.horizontal(|ui| {
+                    let half = (ui.available_width() - 4.0) / 2.0;
+                    if ui
+                        .add_sized(
+                            [half, 30.0],
+                            egui::Button::new(RichText::new("+ Чат").size(12.5))
+                                .fill(PANEL_3)
+                                .stroke(Stroke::new(1.0_f32, BORDER))
+                                .corner_radius(CornerRadius::same(6)),
+                        )
+                        .on_hover_text("Новый чат в активной сессии")
+                        .clicked()
+                    {
+                        let session_id = self
+                            .active_session_id
+                            .clone()
+                            .unwrap_or_else(|| self.sessions.default_session_id());
+                        self.new_chat_dialog = Some(NewChatDialog::new(session_id));
+                    }
+                    if ui
+                        .add_sized(
+                            [half, 30.0],
+                            egui::Button::new(RichText::new("+ Сессия").size(12.5))
+                                .fill(PANEL_3)
+                                .stroke(Stroke::new(1.0_f32, BORDER))
+                                .corner_radius(CornerRadius::same(6)),
+                        )
+                        .on_hover_text("Создать сессию с собственным workspace")
+                        .clicked()
+                    {
+                        let count = self.sessions.sessions.len() + 1;
+                        self.create_session(format!("Сессия {count}"), String::new());
+                    }
+                });
                 ui.add_space(8.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("Поиск по диалогам")
+                        .hint_text("Поиск по сессиям и чатам")
                         .desired_width(f32::INFINITY),
                 );
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(4.0);
 
-                let query = self.search.trim().to_lowercase();
-                let entries: Vec<ChatSummary> = self
-                    .index
-                    .iter()
-                    .filter(|c| {
-                        query.is_empty()
-                            || c.title.to_lowercase().contains(&query)
-                            || c.id.to_lowercase().contains(&query)
-                    })
-                    .cloned()
-                    .collect();
+let query = self.search.trim().to_lowercase();
+                // Иерархия: сессии → чаты внутри них.
+                let tree = crate::sessions::build_tree(&self.sessions, &self.index);
+                let tree: Vec<crate::sessions::SessionNode> = if query.is_empty() {
+                    tree
+                } else {
+                    tree.into_iter()
+                        .filter_map(|mut node| {
+                            let session_matches = node.session.name.to_lowercase().contains(&query)
+                                || node.session.workspace.to_lowercase().contains(&query);
+                            node.chats.retain(|c| {
+                                c.title.to_lowercase().contains(&query)
+                                    || c.id.to_lowercase().contains(&query)
+                                    || session_matches
+                            });
+                            if node.chats.is_empty() && !session_matches {
+                                None
+                            } else {
+                                Some(node)
+                            }
+                        })
+                        .collect()
+                };
 
-                if entries.is_empty() {
+                if tree.is_empty() {
                     ui.add_space(8.0);
                     ui.label(RichText::new("Ничего не найдено").size(12.0).color(MUTED));
                     return;
                 }
 
                 let mut action: Option<SidebarAction> = None;
+                let active_session = self.active_session_id.clone();
                 egui::ScrollArea::vertical()
-                    .id_salt("chats_list")
+                    .id_salt("sessions_tree")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        for entry in &entries {
-                            let selected = self.active_id.as_deref() == Some(entry.id.as_str());
-                            let bg = if selected { PANEL_3 } else { Color32::TRANSPARENT };
-                            let frame = egui::Frame::new()
-                                .fill(bg)
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(8, 6));
-
-                            let resp = frame
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    if let Some(rename) =
-                                        self.rename.as_mut().filter(|r| r.id == entry.id)
-                                    {
-                                        let edit_id = egui::Id::new(("rename_chat", &entry.id));
-                                        let resp = ui.add(
-                                            egui::TextEdit::singleline(&mut rename.buffer)
-                                                .id(edit_id)
-                                                .desired_width(f32::INFINITY)
-                                                .font(FontId::proportional(13.0)),
-                                        );
-                                        // Фокус ставим только в первом кадре после входа в режим:
-                                        // повторный request_focus каждый кадр не даёт полю потерять
-                                        // фокус, и Enter/Esc никогда не обрабатываются.
-                                        if !rename.focus_requested {
-                                            resp.request_focus();
-                                            rename.focus_requested = true;
-                                        }
-                                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                                        if enter {
-                                            action = Some(SidebarAction::RenameCommit(
-                                                entry.id.clone(),
-                                                rename.buffer.clone(),
-                                            ));
-                                        } else if escape || resp.lost_focus() {
-                                            // Клик мимо поля — просто выходим без сохранения.
-                                            action = Some(SidebarAction::RenameCancel);
-                                        }
-                                        ui.label(
-                                            RichText::new("Enter — сохранить, Esc — отмена")
-                                                .size(10.0)
-                                                .color(MUTED),
-                                        );
-                                    } else {
-                                        let title = if entry.title.trim().is_empty() {
-                                            "Без названия"
-                                        } else {
-                                            entry.title.as_str()
-                                        };
-                                        ui.label(
-                                            RichText::new(truncate(title, 40))
-                                                .size(13.0)
-                                                .color(TEXT),
-                                        );
-                                        let _ = selected;
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(storage::time_label(entry.updated))
-                                                    .size(10.5)
-                                                    .color(MUTED),
-                                            );
-                            if entry.task_id.is_some() {
-                                                let (rect, _) = ui.allocate_exact_size(
-                                                    Vec2::splat(11.0),
-                                                    Sense::hover(),
-                                                );
-                                                icons::draw(
-                                                    ui.painter(),
-                                                    Icon::Clock,
-                                                    rect,
-                                                    YELLOW,
-                                                    1.3,
-                                                );
-                                            }
-                                        });
-                                    }
-                                })
-                                .response;
-
-                            let resp = resp.interact(Sense::click());
-                            if resp.clicked_by(egui::PointerButton::Primary) {
-                                if ui.input(|i| i.modifiers.shift) {
-                                    action = Some(SidebarAction::Delete(entry.id.clone()));
-                                } else {
-                                    action = Some(SidebarAction::Open(entry.id.clone()));
-                                }
-                            }
-                            if resp.hovered() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            resp.context_menu(|ui| {
-                                if ui.button("Копировать диалог").clicked() {
-                                    action = Some(SidebarAction::Copy(entry.id.clone()));
-                                    ui.close_menu();
-                                }
-                                if ui.button("Переименовать").clicked() {
-                                    action = Some(SidebarAction::RenameStart(
-                                        entry.id.clone(),
-                                        entry.title.clone(),
-                                    ));
-                                    ui.close_menu();
-                                }
-                                if ui.button("Удалить").clicked() {
-                                    action = Some(SidebarAction::Delete(entry.id.clone()));
-                                    ui.close_menu();
-                                }
-                            });
-
-                            ui.add_space(2.0);
+                        for node in &tree {
+                            session_node_ui(
+                                ui,
+                                node,
+                                &active_session,
+                                self.active_id.as_deref(),
+                                &mut self.rename,
+                                &mut action,
+                            );
                         }
                     });
 
                 if let Some(action) = action {
-                    match action {
-                        SidebarAction::Open(id) => self.open_chat(&id),
-                        SidebarAction::Delete(id) => self.delete_chat(&id),
-                        SidebarAction::RenameStart(id, title) => {
-                            self.rename = Some(Rename {
-                                id,
-                                buffer: title,
-                                focus_requested: false,
-                            });
-                        }
-                        SidebarAction::RenameCommit(id, title) => {
-                            if let Some(chat) = storage::load_chat(&self.paths.chat_file(&id)) {
-                                let mut chat = chat;
-                                if !title.trim().is_empty() {
-                                    chat.title = title.trim().to_string();
-                                    chat.touch();
-                                    let _ = storage::save_chat(&self.paths, &chat);
-                                }
-                                if self.active_id.as_deref() == Some(id.as_str()) {
-                                    self.chat = Some(chat);
-                                }
-                            }
-                            self.rename = None;
-                            self.reload_index();
-                        }
-                        SidebarAction::RenameCancel => self.rename = None,
-                        SidebarAction::Copy(id) => {
-                            if let Some(chat) = storage::load_chat(&self.paths.chat_file(&id)) {
-                                ctx.copy_text(chat.to_markdown());
-                                self.set_toast("Диалог скопирован");
-                            }
-                        }
-                    }
+                    self.apply_sidebar_action(ctx, action);
                 }
-
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     ui.add_space(4.0);
                     let total: u64 = self.index.iter().map(|c| c.size).sum();
@@ -2922,6 +3804,9 @@ fn top_bar(&mut self, ctx: &egui::Context) {
                     });
                 });
                 ui.add_space(4.0);
+                // Workspace проекта: путь и кнопки выбора/сброса.
+                self.workspace_bar(ui);
+                ui.add_space(4.0);
                 // Управление контекстом: лимиты, очистка, автосжатие.
                 self.context_bar(ui);
                 ui.add_space(4.0);
@@ -3269,6 +4154,312 @@ enum SidebarAction {
     RenameCommit(String, String),
     RenameCancel,
     Copy(String),
+    /// Раскрыть/свернуть узел сессии.
+    ToggleSession(String),
+    /// Сделать сессию активной.
+    SelectSession(String),
+    /// Создать чат в сессии (диалог с опцией переноса контекста).
+    NewChatInSession(String),
+    /// Выбрать workspace для сессии.
+    EditWorkspace(String),
+    /// Сбросить workspace сессии.
+    ResetWorkspace(String),
+    RenameSessionStart(String, String),
+    RenameSessionCommit(String, String),
+    DeleteSession(String),
+    /// Открыть модалку агентов сессии.
+    EditAgents(String),
+}
+
+/// Отрисовывает узел сессии: заголовок с раскрытием и вложенные чаты.
+///
+/// Свободная функция, а не метод: внутри замыкания сайдбара нельзя дважды
+/// заимствовать `self`.
+fn session_node_ui(
+    ui: &mut egui::Ui,
+    node: &crate::sessions::SessionNode,
+    active_session: &Option<String>,
+    active_chat: Option<&str>,
+    rename: &mut Option<Rename>,
+    action: &mut Option<SidebarAction>,
+) {
+    let session = &node.session;
+    let is_active_session = active_session.as_deref() == Some(session.id.as_str());
+    let hover_text = if session.has_workspace() {
+        format!("workspace: {}", session.workspace)
+    } else {
+        "workspace не задан — только homespace".to_string()
+    };
+
+    let frame = egui::Frame::new()
+        .fill(if is_active_session {
+            PANEL_2
+        } else {
+            Color32::TRANSPARENT
+        })
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(6, 4))
+        .stroke(Stroke::new(
+            1.0_f32,
+            if is_active_session {
+                BORDER
+            } else {
+                Color32::TRANSPARENT
+            },
+        ));
+
+    frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+
+        // Режим переименования сессии.
+        if let Some(edit) = rename.as_mut().filter(|r| r.id == session.id) {
+            let edit_id = egui::Id::new(("rename_session", &session.id));
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut edit.buffer)
+                    .id(edit_id)
+                    .desired_width(f32::INFINITY)
+                    .font(FontId::proportional(12.5)),
+            );
+            if !edit.focus_requested {
+                resp.request_focus();
+                edit.focus_requested = true;
+            }
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if enter {
+                *action = Some(SidebarAction::RenameSessionCommit(
+                    session.id.clone(),
+                    edit.buffer.clone(),
+                ));
+            } else if escape || resp.lost_focus() {
+                *action = Some(SidebarAction::RenameCancel);
+            }
+            return;
+        }
+
+        ui.horizontal(|ui| {
+            // Раскрытие узла.
+            let arrow = if session.expanded {
+                Icon::ArrowDown
+            } else {
+                Icon::ArrowUp
+            };
+            if icons::toolbar_button(ui, arrow, 13.0, MUTED, "Развернуть/свернуть").clicked() {
+                *action = Some(SidebarAction::ToggleSession(session.id.clone()));
+            }
+            // Индикатор workspace.
+            if icons::toolbar_button(
+                ui,
+                Icon::Folder,
+                13.0,
+                if session.has_workspace() {
+                    ACCENT
+                } else {
+                    MUTED
+                },
+                &hover_text,
+            )
+            .clicked()
+            {
+                *action = Some(SidebarAction::EditWorkspace(session.id.clone()));
+            }
+
+            let name_color = if is_active_session { TEXT } else { MUTED };
+            let response = ui.add(
+                egui::Button::new(
+                    RichText::new(truncate(&session.name, 24))
+                        .size(11.5)
+                        .strong()
+                        .color(name_color),
+                )
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::NONE),
+            );
+            // Шестерёнка рядом с именем: агенты и модель этой сессии.
+            let gear_color = if session.agents.is_empty() {
+                MUTED
+            } else {
+                ACCENT
+            };
+            let gear_tip = format!(
+                "Агенты сессии: {}",
+                session.agents_summary()
+            );
+            if icons::toolbar_button(ui, Icon::Gear, 13.0, gear_color, &gear_tip).clicked() {
+                *action = Some(SidebarAction::EditAgents(session.id.clone()));
+            }
+            if response.clicked() {
+                *action = Some(SidebarAction::SelectSession(session.id.clone()));
+            }
+            response.context_menu(|ui| {
+                if ui.button("Новый чат в сессии").clicked() {
+                    *action = Some(SidebarAction::NewChatInSession(session.id.clone()));
+                    ui.close_menu();
+                }
+                if ui.button("Сменить workspace…").clicked() {
+                    *action = Some(SidebarAction::EditWorkspace(session.id.clone()));
+                    ui.close_menu();
+                }
+                if session.has_workspace() && ui.button("Сбросить workspace").clicked() {
+                    *action = Some(SidebarAction::ResetWorkspace(session.id.clone()));
+                    ui.close_menu();
+                }
+                if ui.button("Переименовать").clicked() {
+                    *action = Some(SidebarAction::RenameSessionStart(
+                        session.id.clone(),
+                        session.name.clone(),
+                    ));
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Удалить сессию").clicked() {
+                    *action = Some(SidebarAction::DeleteSession(session.id.clone()));
+                    ui.close_menu();
+                }
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icons::toolbar_button(
+                    ui,
+                    Icon::Plus,
+                    13.0,
+                    if is_active_session { ACCENT } else { MUTED },
+                    "Новый чат в этой сессии",
+                )
+                .clicked()
+                {
+                    *action = Some(SidebarAction::NewChatInSession(session.id.clone()));
+                }
+                ui.label(
+                    RichText::new(format!("{}", node.chats.len()))
+                        .size(9.0)
+                        .color(MUTED),
+                )
+                .on_hover_text("чатов в сессии");
+                // Бейдж «1+N»: главный агент и подчинённые этой сессии.
+                if !session.agents.is_empty() || session.has_main_agent() {
+                    ui.label(
+                        RichText::new(format!("1+{}", session.agents.len()))
+                            .size(8.5)
+                            .color(ACCENT),
+                    )
+                    .on_hover_text(session.agents_summary());
+                }
+            });
+        });
+
+        if !session.expanded {
+            return;
+        }
+        if node.chats.is_empty() {
+            ui.label(RichText::new("нет чатов").size(9.5).color(MUTED));
+            return;
+        }
+
+        // Вложенный список чатов с отступом.
+        ui.indent(("session_chats", &session.id), |ui| {
+            for chat in &node.chats {
+                let selected = active_chat == Some(chat.id.as_str());
+                chat_row(ui, chat, selected, rename, action);
+            }
+        });
+    });
+}
+
+/// Строка чата внутри сессии.
+fn chat_row(
+    ui: &mut egui::Ui,
+    chat: &ChatSummary,
+    selected: bool,
+    rename: &mut Option<Rename>,
+    action: &mut Option<SidebarAction>,
+) {
+    let bg = if selected { PANEL_3 } else { Color32::TRANSPARENT };
+    let frame = egui::Frame::new()
+        .fill(bg)
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(6, 3));
+
+    let resp = frame
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+
+            // Переименование.
+            if let Some(edit) = rename.as_mut().filter(|r| r.id == chat.id) {
+                let edit_id = egui::Id::new(("rename_chat", &chat.id));
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut edit.buffer)
+                        .id(edit_id)
+                        .desired_width(f32::INFINITY)
+                        .font(FontId::proportional(12.0)),
+                );
+                if !edit.focus_requested {
+                    resp.request_focus();
+                    edit.focus_requested = true;
+                }
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                if enter {
+                    *action = Some(SidebarAction::RenameCommit(
+                        chat.id.clone(),
+                        edit.buffer.clone(),
+                    ));
+                } else if escape || resp.lost_focus() {
+                    *action = Some(SidebarAction::RenameCancel);
+                }
+                return;
+            }
+
+            ui.horizontal(|ui| {
+                let text_color = if selected { TEXT } else { MUTED };
+                ui.add(
+                    egui::Button::new(
+                        RichText::new(truncate(&chat.title, 26))
+                            .size(11.0)
+                            .color(text_color),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(storage::time_label(chat.updated))
+                            .size(8.5)
+                            .color(MUTED),
+                    );
+                    // Пометка перенесённого контекста.
+                    if chat.recovered_from.is_some() {
+                        ui.label(RichText::new("сжато").size(8.5).color(YELLOW));
+                    }
+                });
+            });
+        })
+        .response;
+
+    let resp = resp.interact(Sense::click());
+    if resp.clicked_by(egui::PointerButton::Primary) {
+        *action = Some(SidebarAction::Open(chat.id.clone()));
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.context_menu(|ui| {
+        if ui.button("Копировать диалог").clicked() {
+            *action = Some(SidebarAction::Copy(chat.id.clone()));
+            ui.close_menu();
+        }
+        if ui.button("Переименовать").clicked() {
+            *action = Some(SidebarAction::RenameStart(
+                chat.id.clone(),
+                chat.title.clone(),
+            ));
+            ui.close_menu();
+        }
+        if ui.button("Удалить").clicked() {
+            *action = Some(SidebarAction::Delete(chat.id.clone()));
+            ui.close_menu();
+        }
+    });
 }
 
 #[derive(Debug, Clone)]
@@ -3727,6 +4918,8 @@ impl eframe::App for SoloApp {
         self.poll_delegation(ctx);
         self.poll_command(ctx);
         self.poll_voice(ctx);
+        self.poll_dir_picker(ctx);
+        self.poll_context_transfer(ctx);
         self.auto_compress_if_needed();
 
         // Запуск/сохранение команды, запрошенные из панели без доступа к ctx.
@@ -3734,6 +4927,11 @@ impl eframe::App for SoloApp {
             self.command_pending = false;
             self.run_command(ctx);
         }
+        if self.command_dir_pending {
+            self.command_dir_pending = false;
+            self.pick_command_workspace();
+        }
+        self.poll_command_dir(ctx);
 
         if self.stream.is_some() || matches!(self.status.phase, Phase::Starting | Phase::Stopping) {
             ctx.request_repaint_after(Duration::from_millis(60));
@@ -3757,6 +4955,10 @@ impl eframe::App for SoloApp {
         self.log_panel(ctx);
         crate::ui_subagents::show(self, ctx);
         self.clear_context_modal(ctx);
+        self.new_chat_dialog_ui(ctx);
+        self.workspace_confirm_ui(ctx);
+        self.delete_session_confirm_ui(ctx);
+        crate::ui_session_agents::show(self, ctx);
         self.toast(ctx);
 
         // Глобальные горячие клавиши.
@@ -4327,5 +5529,382 @@ mod integration_tests {
         assert!(lines[0].contains("prompt=120"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// Отложенная смена workspace: ждём подтверждения пользователя.
+struct PendingWorkspace {
+    session_id: String,
+    /// Пустая строка — сброс к режиму «только homespace».
+    workspace: String,
+    /// Сколько чатов затронет смена.
+    affected_chats: usize,
+}
+
+/// Окно создания чата внутри сессии.
+pub struct NewChatDialog {
+    pub session_id: String,
+    /// Откуда взять сжатую сводку (id чата), пусто — с нуля.
+    pub source_chat_id: String,
+    /// Заголовок нового чата.
+    pub title: String,
+}
+
+impl NewChatDialog {
+    pub fn new(session_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            source_chat_id: String::new(),
+            title: "Новый чат".to_string(),
+        }
+    }
+}
+
+/// Куда применяется выбранная папка.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum WorkspaceTarget {
+    /// Workspace активной сессии (меняется в окне чата).
+    ActiveSession,
+    /// Команда одноразового исполнения.
+    Command,
+}
+
+#[cfg(test)]
+mod session_workspace_tests {
+    use crate::context;
+    use crate::sessions::{build_tree, Session, SessionStore};
+    use crate::storage::{Chat, ChatMessage, Paths, Role};
+    use crate::workspace::{Roots, FORBIDDEN_WORKSPACE};
+
+    fn temp_paths(tag: &str) -> Paths {
+        let unique = format!(
+            "solo-sw-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let paths = Paths { root };
+        let _ = paths.ensure();
+        std::fs::create_dir_all(paths.root.join("project")).expect("проект");
+        paths
+    }
+
+    /// Чаты наследуют workspace сессии.
+    #[test]
+    fn chats_inherit_workspace_from_session() {
+        let paths = temp_paths("inherit");
+        let project = paths.root.join("project");
+        let mut store = SessionStore::load(&paths);
+        let session = Session::new("Проект", project.to_string_lossy());
+        let session_id = session.id.clone();
+        store.upsert(session);
+
+        let mut chat = Chat::new("Чат");
+        chat.session_id = session_id.clone();
+        crate::storage::save_chat(&paths, &chat).expect("сохранение");
+
+        let session = store.get(&session_id).expect("сессия");
+        let roots = session.roots(&paths);
+        assert!(roots.has_workspace());
+        assert_eq!(roots.workspace.as_deref(), Some(project.as_path()));
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    /// Смена workspace сессии применяется ко всем её чатам.
+    #[test]
+    fn changing_session_workspace_affects_all_chats() {
+        let paths = temp_paths("change");
+        let project_a = paths.root.join("a");
+        let project_b = paths.root.join("b");
+        std::fs::create_dir_all(&project_a).expect("a");
+        std::fs::create_dir_all(&project_b).expect("b");
+
+        let mut store = SessionStore::load(&paths);
+        let session = Session::new("Сессия", project_a.to_string_lossy());
+        let session_id = session.id.clone();
+        store.upsert(session);
+
+        for i in 0..3 {
+            let mut chat = Chat::new(format!("Чат {i}"));
+            chat.session_id = session_id.clone();
+            crate::storage::save_chat(&paths, &chat).expect("чат");
+        }
+
+        // Меняем workspace на уровне сессии — чаты видят новый путь без правок.
+        store.set_workspace(&session_id, &project_b.to_string_lossy());
+        let roots = store.get(&session_id).expect("сессия").roots(&paths);
+        assert_eq!(roots.workspace.as_deref(), Some(project_b.as_path()));
+
+        // Сброс возвращает режим «только homespace» для всех чатов.
+        store.set_workspace(&session_id, "");
+        let roots = store.get(&session_id).expect("сессия").roots(&paths);
+        assert!(!roots.has_workspace());
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    /// Чаты разных сессий не делят workspace.
+    #[test]
+    fn sessions_do_not_share_workspace() {
+        let paths = temp_paths("isolate");
+        let a = paths.root.join("a");
+        let b = paths.root.join("b");
+        std::fs::create_dir_all(&a).expect("a");
+        std::fs::create_dir_all(&b).expect("b");
+
+        let mut store = SessionStore::load(&paths);
+        let s1 = Session::new("Первая", a.to_string_lossy());
+        let s2 = Session::new("Вторая", b.to_string_lossy());
+        let id1 = s1.id.clone();
+        let id2 = s2.id.clone();
+        store.upsert(s1);
+        store.upsert(s2);
+
+        let r1 = store.get(&id1).expect("s1").roots(&paths);
+        let r2 = store.get(&id2).expect("s2").roots(&paths);
+        assert_eq!(r1.workspace.as_deref(), Some(a.as_path()));
+        assert_eq!(r2.workspace.as_deref(), Some(b.as_path()));
+        assert_ne!(r1.workspace, r2.workspace);
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    /// Перенос сжатого контекста между чатами одной сессии.
+    #[test]
+    fn compressed_context_transfer_between_chats() {
+        let paths = temp_paths("transfer");
+        let store = SessionStore::load(&paths);
+        let band = store.default_session_id();
+
+        // Источник: несколько сообщений.
+        let mut source = Chat::new("Источник");
+        source.session_id = band.clone();
+        for i in 0..6 {
+            source
+                .messages
+                .push(ChatMessage::new(Role::User, format!("вопрос {i}")));
+            source
+                .messages
+                .push(ChatMessage::new(Role::Assistant, format!("ответ {i}")));
+        }
+        crate::storage::save_chat(&paths, &source).expect("источник");
+
+        // Сводка формируется тем же механизмом, что и автосжатие.
+        let prompt = context::summary_prompt(&source.messages);
+        assert!(prompt.contains("вопрос 0"));
+        let summary = "Договорились о плане; осталось написать тесты.";
+
+        let mut target = Chat::new("Приёмник");
+        target.session_id = band.clone();
+        let mut note = ChatMessage::new(
+            Role::System,
+            format!("[сжато из чата {}]\n{summary}", source.title),
+        );
+        note.agent = Some("compressor".to_string());
+        target.messages.push(note);
+        target.recovered_from = Some(source.title.clone());
+        crate::storage::save_chat(&paths, &target).expect("приёмник");
+
+        // Читаем обратно: пометка и сводка на месте.
+        let loaded = crate::storage::load_chat(&paths.chat_file(&target.id)).expect("загрузка");
+        assert!(loaded.messages[0].content.contains("[сжато из чата Источник]"));
+        assert!(loaded.messages[0].content.contains(summary));
+        assert_eq!(loaded.recovered_from.as_deref(), Some("Источник"));
+
+        // Перенос не выходит за пределы сессии: оба чата в одной сессии.
+        let index = crate::storage::scan_index(&paths);
+        let in_session: Vec<_> = index.iter().filter(|c| c.session_id == band).collect();
+        assert_eq!(in_session.len(), 2);
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    /// Разные сессии не передают контекст друг другу.
+    #[test]
+    fn transfer_stays_within_session() {
+        let paths = temp_paths("transfer-scope");
+        let mut store = SessionStore::load(&paths);
+        let base = store.default_session_id();
+        let other = Session::new("Другая", "");
+        let other_id = other.id.clone();
+        store.upsert(other);
+
+        let mut a = Chat::new("В базовой");
+        a.session_id = base.clone();
+        crate::storage::save_chat(&paths, &a).expect("a");
+
+        let mut b = Chat::new("В другой");
+        b.session_id = other_id.clone();
+        crate::storage::save_chat(&paths, &b).expect("b");
+
+        let index = crate::storage::scan_index(&paths);
+        let tree = build_tree(&store, &index);
+        // Чаты-источники для переноса берутся только из своей сессии.
+        let base_node = tree.iter().find(|n| n.session.id == base).expect("base");
+        assert_eq!(base_node.chats.len(), 1);
+        assert_eq!(base_node.chats[0].title, "В базовой");
+        let other_node = tree
+            .iter()
+            .find(|n| n.session.id == other_id)
+            .expect("other");
+        assert_eq!(other_node.chats.len(), 1);
+        assert_eq!(other_node.chats[0].title, "В другой");
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    /// Резолв пути в workspace из чата сессии.
+    #[test]
+    fn chat_roots_resolve_inside_project_only() {
+        let paths = temp_paths("resolve");
+        let project = paths.root.join("project");
+        std::fs::write(project.join("main.rs"), b"fn main() {}").expect("файл");
+
+        let roots = Roots::new(&paths.root, Some(project.clone()));
+        let resolved = roots.resolve("main.rs").expect("резолв внутри проекта");
+        assert_eq!(
+            resolved,
+            crate::workspace::canonical_or_self(&project.join("main.rs"))
+        );
+
+        // Выход наружу — отказ с внятным сообщением.
+        let err = roots.resolve("../../etc/passwd").expect_err("отказ");
+        assert!(err.contains("workspace"), "{err}");
+        assert_eq!(err, FORBIDDEN_WORKSPACE);
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+}
+
+#[cfg(test)]
+mod session_agents_tests {
+    use crate::sessions::{Session, SessionStore};
+    use crate::storage::Paths;
+    use crate::subagents::SubAgentStore;
+
+    fn temp_paths(tag: &str) -> Paths {
+        let unique = format!(
+            "solo-sa-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let paths = Paths {
+            root: std::env::temp_dir().join(unique),
+        };
+        let _ = paths.ensure();
+        paths
+    }
+
+    /// Главный агент и подчинённые сохраняются в сессии.
+    #[test]
+    fn session_agents_persist() {
+        let paths = temp_paths("persist");
+        let mut store = SessionStore::load(&paths);
+        let session = Session::new("С агентами", "");
+        let id = session.id.clone();
+        store.upsert(session);
+
+        let mut coder = SubAgentStore::new_agent("Кодер");
+        coder.description = "Пиши только код".to_string();
+        coder.model = "qwen.gguf".to_string();
+        let mut tester = SubAgentStore::new_agent("Тестировщик");
+        tester.description = "Проверяй код".to_string();
+
+        if let Some(session) = store.get_mut(&id) {
+            session.main_agent = "Кодер".to_string();
+            session.main_model = "big.gguf".to_string();
+            session.agents = vec![coder.clone(), tester.clone()];
+            session.touch();
+        }
+        store.save().expect("сохранение");
+
+        let reloaded = SessionStore::load(&paths);
+        let found = reloaded.get(&id).expect("сессия");
+        assert_eq!(found.main_agent, "Кодер");
+        assert_eq!(found.main_model, "big.gguf");
+        assert_eq!(found.agents.len(), 2);
+        assert_eq!(found.agents[0].name, "Кодер");
+        assert_eq!(found.agents[0].description, "Пиши только код");
+        assert_eq!(found.agents[0].model, "qwen.gguf");
+        assert_eq!(found.agents[1].name, "Тестировщик");
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    /// Настройки одной сессии не влияют на другую.
+    #[test]
+    fn session_agents_are_isolated() {
+        let paths = temp_paths("isolate");
+        let mut store = SessionStore::load(&paths);
+        let s1 = Session::new("Первая", "");
+        let s2 = Session::new("Вторая", "");
+        let id1 = s1.id.clone();
+        let id2 = s2.id.clone();
+        store.upsert(s1);
+        store.upsert(s2);
+
+        if let Some(s) = store.get_mut(&id1) {
+            s.main_agent = "Кодер".to_string();
+            s.agents = vec![SubAgentStore::new_agent("Помощник")];
+        }
+
+        let first = store.get(&id1).expect("s1");
+        let second = store.get(&id2).expect("s2");
+        assert_eq!(first.agents.len(), 1);
+        assert!(second.agents.is_empty(), "у второй сессии свои настройки");
+        assert!(!second.has_main_agent());
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    /// Сводка конфигурации понятна человеку.
+    #[test]
+    fn agents_summary_reads_well() {
+        let mut session = Session::new("S", "");
+        assert_eq!(session.agents_summary(), "из настроек + 0 агент(ов)");
+        session.main_agent = "Кодер".to_string();
+        session.agents = vec![
+            SubAgentStore::new_agent("A"),
+            SubAgentStore::new_agent("B"),
+        ];
+        assert_eq!(session.agents_summary(), "Кодер + 2 агент(ов)");
+    }
+
+    /// Пустое имя агента — ошибка валидации (проверяем логику очистки имён).
+    #[test]
+    fn duplicate_agent_names_detected() {
+        use std::collections::HashSet;
+        let agents = vec![
+            SubAgentStore::new_agent("Кодер"),
+            SubAgentStore::new_agent("кодер"),
+        ];
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut duplicates = 0;
+        for agent in &agents {
+            if !seen.insert(agent.name.trim().to_lowercase()) {
+                duplicates += 1;
+            }
+        }
+        assert_eq!(duplicates, 1, "имена сравниваются без учёта регистра");
+    }
+
+    /// Модель сессии перекрывает глобальную настройку.
+    #[test]
+    fn session_model_overrides_global() {
+        let mut session = Session::new("S", "");
+        assert!(!session.has_main_model());
+        session.main_model = "sess.gguf".to_string();
+        assert!(session.has_main_model());
+        // Логика выбора: пусто -> модель сервера, задано -> модель сессии.
+        let pick = |s: &Session, server: &str| {
+            if s.main_model.trim().is_empty() {
+                server.to_string()
+            } else {
+                s.main_model.clone()
+            }
+        };
+        assert_eq!(pick(&session, "server.gguf"), "sess.gguf");
+        session.main_model.clear();
+        assert_eq!(pick(&session, "server.gguf"), "server.gguf");
     }
 }

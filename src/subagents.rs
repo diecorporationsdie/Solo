@@ -354,12 +354,27 @@ struct StepOutcome {
 /// здесь не используется — выбор модели остаётся за вызывающим кодом).
 /// Стартовый контекст — только `microcontext.summary` и новая задача;
 /// полная история диалога субагенту не передаётся.
+#[allow(dead_code)]
 pub async fn delegate(
     paths: &Paths,
     store: &MicroContextStore,
     agent: &SubAgent,
     task: &str,
     client: &LlamaClient,
+) -> DelegateResult {
+    delegate_in(paths, store, agent, task, client, None).await
+}
+
+/// То же, но с workspace сессии: субагент работает в том же проекте.
+///
+/// `None` — субагент ограничен только homespace.
+pub async fn delegate_in(
+    paths: &Paths,
+    store: &MicroContextStore,
+    agent: &SubAgent,
+    task: &str,
+    client: &LlamaClient,
+    workspace: Option<PathBuf>,
 ) -> DelegateResult {
     let task = task.trim();
     if task.is_empty() {
@@ -384,7 +399,9 @@ pub async fn delegate(
         .unwrap_or_default();
     let mut steps_done = contexts.get(&agent.id).map(|ctx| ctx.steps).unwrap_or(0);
     let mut labels: Vec<String> = Vec::new();
-    let system = system_prompt(agent);
+    // Workspace сессии передаётся субагенту: он видит те же два корня.
+    let roots = crate::workspace::Roots::new(paths.root.clone(), workspace);
+    let system = format!("{}\n\n{}", system_prompt(agent), roots.prompt_section());
 
     // Шаг 1 — план: краткое резюме предыдущей работы + новая задача.
     let plan_request = plan_prompt(&previous, task);
@@ -1130,3 +1147,30 @@ mod tests {
         assert!((context_percent(u32::MAX) - 100.0).abs() < f32::EPSILON);
     }
 }
+
+    #[test]
+    fn delegate_in_carries_workspace_into_prompt() {
+        // Проверяем именно текст про корни, который увидит субагент.
+        let home = std::env::temp_dir().join(format!(
+            "solo-sub-ws-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let work = home.join("project");
+        let _ = std::fs::create_dir_all(&work);
+
+        let roots = crate::workspace::Roots::new(&home, Some(work.clone()));
+        let section = roots.prompt_section();
+        assert!(section.contains("workspace"), "{section}");
+        assert!(section.contains(&work.display().to_string()), "{section}");
+
+        // Без workspace — только homespace, без упоминания рабочей папки.
+        let solo = crate::workspace::Roots::homespace_only(&home);
+        let section = solo.prompt_section();
+        assert!(!section.contains("два корня"), "{section}");
+
+        let _ = std::fs::remove_dir_all(&home);
+    }

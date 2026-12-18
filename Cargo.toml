@@ -1,6 +1,6 @@
 [package]
 name = "solo"
-version = "0.1.0"
+version = "1.0.1"
 edition = "2021"
 rust-version = "1.81"
 description = "Solo — карманный локальный ИИ-движок, CLI-агент и автономный планировщик задач"

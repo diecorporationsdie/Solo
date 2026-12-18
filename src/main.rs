@@ -14,15 +14,18 @@ mod icons;
 mod llama_runner;
 mod models;
 mod runtime;
+mod sessions;
 mod storage;
 mod subagents;
 mod tasks;
 mod tools;
 mod ui;
 mod ui_settings;
+mod ui_session_agents;
 mod ui_subagents;
 mod ui_tasks;
 mod voice;
+mod workspace;
 
 use clap::Parser;
 
