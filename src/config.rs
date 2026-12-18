@@ -161,6 +161,27 @@ pub struct AppConfig {
     /// Разрешить модели вызывать инструменты из ./tools/.
     #[serde(default = "default_true")]
     pub tools_enabled: bool,
+    /// Следить за заполнением контекста (индикатор в чате).
+    #[serde(default = "default_true")]
+    pub context_watch: bool,
+    /// Автоматически сжимать старую часть диалога.
+    #[serde(default)]
+    pub context_autocompress: bool,
+    /// Порог автосжатия, проценты.
+    #[serde(default = "default_compress_threshold")]
+    pub compress_threshold: f32,
+    /// Сколько последних сообщений не сжимать.
+    #[serde(default = "default_keep_last")]
+    pub compress_keep_last: usize,
+    /// Голосовой режим — показывает микрофон в чате.
+    #[serde(default)]
+    pub voice_enabled: bool,
+    /// Озвучивать ответы агента.
+    #[serde(default)]
+    pub voice_output: bool,
+    /// Субагенты, подключённые к текущему чату (id).
+    #[serde(default)]
+    pub chat_subagents: Vec<String>,
     /// Размер контекста (`-c`).
     #[serde(default = "default_ctx")]
     pub ctx_size: u32,
@@ -225,6 +246,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_compress_threshold() -> f32 {
+    85.0
+}
+
+fn default_keep_last() -> usize {
+    6
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -236,6 +265,13 @@ impl Default for AppConfig {
             ram_limit_mib: 0,
             use_mlock: false,
             tools_enabled: true,
+            context_watch: true,
+            context_autocompress: false,
+            compress_threshold: default_compress_threshold(),
+            compress_keep_last: default_keep_last(),
+            voice_enabled: false,
+            voice_output: false,
+            chat_subagents: Vec::new(),
             ctx_size: default_ctx(),
             temperature: default_temperature(),
             top_p: default_top_p(),
@@ -314,6 +350,10 @@ impl AppConfig {
         if self.host.trim().is_empty() {
             self.host = default_host();
         }
+        // Порог сжатия держим в разумных пределах: ниже 30% сжимать бессмысленно,
+        // выше 99% — уже поздно.
+        self.compress_threshold = self.compress_threshold.clamp(30.0, 99.0);
+        self.compress_keep_last = self.compress_keep_last.clamp(2, 50);
     }
 
     pub fn agent(&self, name: &str) -> Option<&AgentProfile> {

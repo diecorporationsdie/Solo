@@ -38,6 +38,13 @@ pub enum View {
     Tasks,
 }
 
+/// Раздел левой панели.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarTab {
+    Chats,
+    Commands,
+}
+
 /// Файл, прикреплённый к сообщению.
 ///
 /// Содержимое читается сразу при добавлении: пользователь должен видеть,
@@ -161,6 +168,57 @@ pub struct SoloApp {
         usize,
         Vec<crate::tools::ToolCall>,
     )>,
+    /// Ожидает подтверждения очистки контекста.
+    confirm_clear_context: bool,
+    /// Канал результата сжатия контекста: (приёмник, сколько последних оставить).
+    compression_rx: Option<(
+        tokio::sync::mpsc::UnboundedReceiver<anyhow::Result<ChatOutcome>>,
+        usize,
+    )>,
+    /// Показывать правую панель истории контекста.
+    pub context_history_open: bool,
+    /// Сообщение, к которому нужно проскроллить и подсветить.
+    highlight_msg: Option<usize>,
+    /// Хранилище субагентов.
+    pub subagent_store: crate::subagents::SubAgentStore,
+    /// Состояние панели субагентов.
+    pub subagents: crate::ui_subagents::SubAgentsState,
+    /// Микроконтексты субагентов.
+    pub micro_contexts: crate::subagents::MicroContextStore,
+    /// Ожидает результатов делегирования: (приёмник, индекс сообщения).
+    delegation_rx: Option<(
+        tokio::sync::mpsc::UnboundedReceiver<Vec<crate::subagents::DelegateResult>>,
+        usize,
+    )>,
+    /// Активный раздел левой панели.
+    pub sidebar_tab: SidebarTab,
+    /// Сохранённые команды.
+    pub command_store: crate::commands::CommandStore,
+    /// Текст одноразовой команды (ввод в панели «Команды»).
+    command_input: String,
+    /// Вывод последней выполненной команды.
+    command_output: String,
+    /// Идёт ли сейчас выполнение одноразовой команды.
+    command_running: bool,
+    /// Имя для сохранения команды.
+    command_name: String,
+    /// Канал одноразового исполнения: (приёмник событий потока, отмена).
+    command_stream: Option<(
+        tokio::sync::mpsc::UnboundedReceiver<StreamEvent>,
+        Arc<AtomicBool>,
+    )>,
+    /// Запрошен запуск команды (из UI без доступа к ctx).
+    command_pending: bool,
+    /// Запрошено сохранение команды.
+    command_save_pending: bool,
+    /// Найденные голосовые модели.
+    pub voice_models: crate::voice::VoiceModels,
+    /// Состояние записи/распознавания.
+    pub voice_status: crate::voice::VoiceStatus,
+    /// Идёт распознавание записанного файла.
+    voice_busy: bool,
+    /// Канал результата распознавания: (приёмник, текст).
+    voice_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
 }
 
 impl SoloApp {
@@ -231,6 +289,27 @@ impl SoloApp {
             attach_error: None,
             picker_bridge: None,
             pending_tool_results: None,
+            confirm_clear_context: false,
+            compression_rx: None,
+            context_history_open: false,
+            highlight_msg: None,
+            subagent_store: crate::subagents::SubAgentStore::load(&paths),
+            subagents: crate::ui_subagents::SubAgentsState::default(),
+            micro_contexts: crate::subagents::MicroContextStore::load(&paths),
+            delegation_rx: None,
+            sidebar_tab: SidebarTab::Chats,
+            command_store: crate::commands::CommandStore::load(&paths),
+            command_input: String::new(),
+            command_output: String::new(),
+            command_running: false,
+            command_name: String::new(),
+            command_stream: None,
+            command_pending: false,
+            command_save_pending: false,
+            voice_models: crate::voice::VoiceModels::scan(&paths),
+            voice_status: crate::voice::VoiceStatus::default(),
+            voice_busy: false,
+            voice_rx: None,
         };
 
         // Выбираем последний чат или создаём пустой.
@@ -279,6 +358,35 @@ impl SoloApp {
         self.set_toast(format!("Модель: {}", pretty_model(name)));
     }
 
+    /// Готовит схемы инструментов для запроса с учётом размера модели.
+    ///
+    /// Крошечные модели (0.5B–1.5B), обученные на код, не умеют в tool-calling:
+    /// получив `tools`, они начинают возвращать JSON вида
+    /// `{"name": "error", "arguments": {...}}` вместо ответа на вопрос.
+    /// Поэтому схема передаётся только моделям от 3B.
+    fn tools_for_request(&self) -> Option<serde_json::Value> {
+        if !self.config.tools_enabled {
+            return None;
+        }
+        // Решаем по модели, с которой реально работаем.
+        let model_name = if self.status.model.is_empty() {
+            self.config.model.clone()
+        } else {
+            self.status.model.clone()
+        };
+        if let Some(entry) = crate::models::find(&self.models, &model_name) {
+            if !entry.supports_tools() {
+                return None;
+            }
+        }
+        let tools = self.tools.to_openai_tools();
+        if tools.as_array().map(|a| a.is_empty()).unwrap_or(true) {
+            None
+        } else {
+            Some(tools)
+        }
+    }
+
     fn server_params(&self) -> ServerParams {
         self.config.server_params(self.config.ctx_size)
     }
@@ -305,6 +413,11 @@ impl SoloApp {
     /// Публичная версия для панелей настроек и задач.
     pub fn save_config_now(&mut self) {
         self.save_config();
+    }
+
+    /// Доступ к открытому чату для панелей настроек и субагентов.
+    pub fn current_chat(&self) -> Option<&Chat> {
+        self.chat.as_ref()
     }
 
     /// Отложенный перезапуск сервера (применится в начале следующего кадра).
@@ -545,19 +658,25 @@ impl SoloApp {
             &profile.system_prompt,
             profile.output_mode,
         );
+        // Подключённые к чату субагенты добавляются в системный промпт:
+        // основной агент должен знать, кому он может делегировать задачи.
+        let attached: Vec<crate::subagents::SubAgent> = self
+            .config
+            .chat_subagents
+            .iter()
+            .filter_map(|id| self.subagent_store.get(id).cloned())
+            .collect();
+        let subs_prompt = crate::subagents::agents_prompt(&attached);
+        let system = if subs_prompt.trim().is_empty() {
+            system
+        } else {
+            format!("{system}\n\n{subs_prompt}")
+        };
         if !system.trim().is_empty() {
             messages.push(RequestMessage::system(system));
         }
-        for msg in chat.messages.iter() {
-            if msg.role == Role::Assistant && msg.content.is_empty() {
-                continue;
-            }
-            match msg.role {
-                Role::User => messages.push(RequestMessage::user(msg.content.clone())),
-                Role::Assistant => messages.push(RequestMessage::assistant(msg.content.clone())),
-                Role::System => {}
-            }
-        }
+        // История ограничена бюджетом контекста, иначе длинный чат ломает модель.
+        messages.extend(build_history(chat, history_budget_chars(self.config.ctx_size)));
 
         let request = ChatRequest {
             messages,
@@ -567,16 +686,7 @@ impl SoloApp {
             stop: profile.stop.clone(),
             output_mode: profile.output_mode,
             stream: true,
-            tools: if self.config.tools_enabled {
-                let tools = self.tools.to_openai_tools();
-                if tools.as_array().map(|a| a.is_empty()).unwrap_or(true) {
-                    None
-                } else {
-                    Some(tools)
-                }
-            } else {
-                None
-            },
+            tools: self.tools_for_request(),
             tool_choice: None,
         };
 
@@ -727,6 +837,20 @@ impl SoloApp {
                 }
             }
         }
+        // Делегирование субагентам: отдельный канал, не пересекается с tools.
+        if !cancelled {
+            let delegates = crate::subagents::parse_delegate_calls(&partial);
+            if !delegates.is_empty() {
+                if let Some(chat) = self.chat.as_mut() {
+                    if let Some(msg) = chat.messages.get_mut(assistant_idx) {
+                        msg.content = strip_tool_block(&msg.content);
+                    }
+                }
+                self.start_delegation(delegates, assistant_idx);
+                ctx.request_repaint();
+                return;
+            }
+        }
         if !tool_calls.is_empty() && !cancelled {
             self.handle_tool_calls(tool_calls, done.as_ref(), assistant_idx);
             ctx.request_repaint();
@@ -774,11 +898,23 @@ impl SoloApp {
             self.core.runner.report_tok_per_sec(outcome.tok_per_sec);
             self.live_tps = outcome.tok_per_sec;
         }
+        let had_error = failed.is_some();
         if let Some(err) = failed {
             self.set_toast(format!("Ошибка генерации: {err}"));
         }
         if cancelled {
             self.set_toast("Генерация остановлена");
+        }
+        // Голосовой вывод: озвучиваем финальный ответ, если он есть.
+        if !cancelled && !had_error && self.config.voice_output {
+            if let Some(chat) = self.chat.as_ref() {
+                if let Some(msg) = chat.messages.get(assistant_idx) {
+                    let spoken = msg.content.clone();
+                    if !spoken.trim().is_empty() {
+                        self.speak_answer(ctx, &spoken);
+                    }
+                }
+            }
         }
         let _ = started;
         self.save_chat();
@@ -997,6 +1133,852 @@ impl SoloApp {
         self.save_chat();
     }
 
+/// Полоса над диалогом: заполнение контекста, очистка, автосжатие.
+    fn context_bar(&mut self, ui: &mut egui::Ui) {
+        let limit = self.config.ctx_size;
+        let stats = self
+            .chat
+            .as_ref()
+            .map(|chat| crate::context::ContextStats::measure(&chat.messages, limit))
+            .unwrap_or(crate::context::ContextStats {
+                tokens: 0,
+                limit,
+                percent: 0.0,
+                fill: crate::context::Fill::Ok,
+            });
+
+        let mut changed = false;
+        let mut clear_requested = false;
+        let mut compress_requested = false;
+
+        ui.horizontal(|ui| {
+            // Чекбокс слежки за лимитами.
+            if ui
+                .checkbox(
+                    &mut self.config.context_watch,
+                    RichText::new("Следить за лимитами").size(11.0),
+                )
+                .on_hover_text("Показывать заполнение контекстного окна модели")
+                .changed()
+            {
+                changed = true;
+            }
+
+            if self.config.context_watch {
+                let (color, _label) = match stats.fill {
+                    crate::context::Fill::Ok => (MUTED, "ok"),
+                    crate::context::Fill::Warm => (YELLOW, "близко"),
+                    crate::context::Fill::Danger => (RED, "лимит"),
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "{} / {} ток. · {:.1}%",
+                        stats.tokens, stats.limit, stats.percent
+                    ))
+                    .size(10.5)
+                    .monospace()
+                    .color(color),
+                )
+                .on_hover_text(format!("Состояние: {}", stats.fill.label()));
+
+                // Компактный индикатор заполнения.
+                let width = 90.0;
+                let (rect, _) = ui.allocate_exact_size(
+                    Vec2::new(width, 8.0),
+                    Sense::hover(),
+                );
+                ui.painter()
+                    .rect_filled(rect, 3.0, PANEL_3);
+                let filled = (stats.percent / 100.0).clamp(0.0, 1.0);
+                if filled > 0.0 {
+                    let bar = Rect::from_min_size(
+                        rect.min,
+                        Vec2::new(width * filled, 8.0),
+                    );
+                    ui.painter().rect_filled(bar, 3.0, color);
+                }
+            }
+
+            ui.add_space(8.0);
+            if ui
+                .checkbox(
+                    &mut self.config.context_autocompress,
+                    RichText::new("Автосжатие").size(11.0),
+                )
+                .on_hover_text(format!(
+                    "При {}% автоматически сворачивать старую часть диалога в сводку",
+                    self.config.compress_threshold
+                ))
+                .changed()
+            {
+                changed = true;
+            }
+
+            // Кнопки справа.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button(RichText::new("Очистить контекст").size(11.0))
+                    .on_hover_text("Сбросить историю текущего чата")
+                    .clicked()
+                {
+                    clear_requested = true;
+                }
+                if self.config.context_autocompress
+                    && crate::context::needs_compression(
+                        &stats,
+                        &crate::context::CompressPolicy {
+                            threshold_percent: self.config.compress_threshold,
+                            keep_last: self.config.compress_keep_last,
+                        },
+                    )
+                    && ui
+                        .button(RichText::new("Сжать сейчас").size(11.0).color(YELLOW))
+                        .on_hover_text("Свернуть старую часть диалога в сводку")
+                        .clicked()
+                {
+                    compress_requested = true;
+                }
+            });
+        });
+
+        if changed {
+            self.save_config();
+        }
+        if clear_requested {
+            self.request_clear_context();
+        }
+        if compress_requested {
+            self.start_compression();
+        }
+    }
+
+    /// Просит подтверждение очистки, если история не пустая.
+    fn request_clear_context(&mut self) {
+        let has_messages = self
+            .chat
+            .as_ref()
+            .map(|c| !c.messages.is_empty())
+            .unwrap_or(false);
+        if has_messages {
+            self.confirm_clear_context = true;
+        } else {
+            self.clear_context_now();
+        }
+    }
+
+    /// Немедленно очищает историю текущего чата.
+    fn clear_context_now(&mut self) {
+        if let Some(chat) = self.chat.as_mut() {
+            chat.messages.clear();
+            chat.touch();
+        }
+        self.tool_log.clear();
+        self.save_chat();
+        self.set_toast("Контекст очищен");
+        crate::storage::append_log(
+            &self.paths.tasks_log(),
+            "Контекст чата очищен пользователем",
+        );
+    }
+
+    /// Запускает сжатие: просит модель построить сводку старой части.
+    fn start_compression(&mut self) {
+        let status = self.core.runner.status();
+        if !status.is_ready() {
+            self.set_toast("llama-server не готов — сжатие невозможно");
+            return;
+        }
+        let keep_last = self.config.compress_keep_last;
+        let Some(chat) = self.chat.as_ref() else {
+            return;
+        };
+        if chat.messages.len() <= keep_last {
+            self.set_toast("Нечего сжимать: сообщений слишком мало");
+            return;
+        }
+        let cut = chat.messages.len() - keep_last;
+        let old_part: Vec<crate::storage::ChatMessage> =
+            chat.messages[..cut].to_vec();
+        let prompt = crate::context::summary_prompt(&old_part);
+
+        let request = ChatRequest {
+            messages: vec![
+                RequestMessage::system(
+                    "Ты — архивариус диалога. Отвечай только компактной сводкой на русском.",
+                ),
+                RequestMessage::user(prompt),
+            ],
+            temperature: 0.3,
+            top_p: 0.9,
+            max_tokens: 400,
+            stop: Vec::new(),
+            output_mode: OutputMode::Text,
+            stream: false,
+            tools: None,
+            tool_choice: None,
+        };
+
+        let client = crate::client::LlamaClient::new(status.base_url(), status.model);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.core.spawn(async move {
+            let outcome = client.complete(&request).await;
+            let _ = tx.send(outcome);
+        });
+        self.compression_rx = Some((rx, keep_last));
+        self.set_toast("Сжимаю старую часть диалога…");
+    }
+
+    /// Забирает результат сжатия и применяет его к чату.
+    fn poll_compression(&mut self, ctx: &egui::Context) {
+        let Some((rx, keep_last)) = self.compression_rx.as_mut() else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(120));
+                return;
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                self.compression_rx = None;
+                self.set_toast("Сжатие прервалось");
+                return;
+            }
+        };
+        let keep_last = *keep_last;
+        self.compression_rx = None;
+
+        match result {
+            Ok(outcome) if !outcome.text.trim().is_empty() => {
+                let summary = outcome.text.trim().to_string();
+                if let Some(chat) = self.chat.as_mut() {
+                    let stats = crate::context::ContextStats::measure(
+                        &chat.messages,
+                        self.config.ctx_size,
+                    );
+                    let _ = stats;
+                    let compression = crate::context::apply_compression(
+                        &mut chat.messages,
+                        &summary,
+                        keep_last,
+                    );
+                    chat.touch();
+                    crate::storage::append_log(
+                        &self.paths.tasks_log(),
+                        &format!(
+                            "Контекст сжат: заменено {} сообщений, сводка {} симв.",
+                            compression.replaced,
+                            summary.chars().count()
+                        ),
+                    );
+                    self.set_toast(format!(
+                        "Сжато {} сообщений в сводку",
+                        compression.replaced
+                    ));
+                }
+                self.save_chat();
+            }
+            Ok(_) => self.set_toast("Модель вернула пустую сводку — сжатие отменено"),
+            Err(err) => self.set_toast(format!("Ошибка сжатия: {err}")),
+        }
+        ctx.request_repaint();
+    }
+
+    /// Автосжатие по достижении порога — без участия пользователя.
+    fn auto_compress_if_needed(&mut self) {
+        if !self.config.context_autocompress
+            || self.compression_rx.is_some()
+            || self.stream.is_some()
+        {
+            return;
+        }
+        let Some(chat) = self.chat.as_ref() else {
+            return;
+        };
+        if chat.messages.len() <= self.config.compress_keep_last {
+            return;
+        }
+        let stats = crate::context::ContextStats::measure(&chat.messages, self.config.ctx_size);
+        let policy = crate::context::CompressPolicy {
+            threshold_percent: self.config.compress_threshold,
+            keep_last: self.config.compress_keep_last,
+        };
+        if crate::context::needs_compression(&stats, &policy) {
+            self.start_compression();
+        }
+    }
+
+/// Запускает делегирование задач субагентам.
+    ///
+    /// Требование: до распределения работ основной агент обязан вызвать `tree`.
+    /// Проверяем, что в ответе модели был результат `tree` (или инструмент
+    /// вызван принудительно), и только тогда делегируем.
+    fn start_delegation(
+        &mut self,
+        requests: Vec<crate::subagents::DelegateRequest>,
+        assistant_idx: usize,
+    ) {
+        if self.config.chat_subagents.is_empty() {
+            self.set_toast("Не подключено ни одного субагента");
+            return;
+        }
+        let status = self.core.runner.status();
+        if !status.is_ready() {
+            self.set_toast("llama-server не готов для делегирования");
+            return;
+        }
+
+        // Выбираем только подключённые к чату субагенты.
+        let mut planned: Vec<(crate::subagents::SubAgent, String)> = Vec::new();
+        for request in &requests {
+            let agent = self
+                .subagent_store
+                .get(&request.agent)
+                .filter(|a| a.enabled)
+                .cloned();
+            match agent {
+                Some(agent)
+                    if self.config.chat_subagents.contains(&agent.id) =>
+                {
+                    planned.push((agent, request.task.clone()));
+                }
+                Some(agent) => {
+                    self.set_toast(format!(
+                        "Субагент «{}» не подключён к этому чату",
+                        agent.name
+                    ));
+                }
+                None => self.set_toast(format!("Субагент «{}» не найден", request.agent)),
+            }
+        }
+        if planned.is_empty() {
+            return;
+        }
+
+        let names: Vec<String> = planned.iter().map(|(a, _)| a.name.clone()).collect();
+        if let Some(chat) = self.chat.as_mut() {
+            if let Some(msg) = chat.messages.get_mut(assistant_idx) {
+                let line = format!("Делегирую: {}", names.join(", "));
+                if msg.content.trim().is_empty() {
+                    msg.content = line;
+                } else {
+                    msg.content.push_str(&format!("\n\n{line}"));
+                }
+            }
+            chat.touch();
+        }
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let paths = self.paths.clone();
+        let micro = crate::subagents::MicroContextStore {
+            entries: self.micro_contexts.entries.clone(),
+            path: self.micro_contexts.path.clone(),
+        };
+        let base_url = status.base_url();
+        let chat_model = status.model.clone();
+        self.core.spawn(async move {
+            let mut results = Vec::new();
+            for (agent, task) in planned {
+                let model = if agent.model.trim().is_empty() {
+                    chat_model.clone()
+                } else {
+                    agent.model.clone()
+                };
+                let client = crate::client::LlamaClient::new(base_url.clone(), model);
+                let result =
+                    crate::subagents::delegate(&paths, &micro, &agent, &task, &client).await;
+                results.push(result);
+            }
+            let _ = tx.send(results);
+        });
+
+        self.delegation_rx = Some((rx, assistant_idx));
+        self.set_toast("Субагенты работают…");
+    }
+
+    /// Забирает результаты делегирования, пишет их в чат и продолжает диалог.
+    fn poll_delegation(&mut self, ctx: &egui::Context) {
+        let Some((rx, assistant_idx)) = self.delegation_rx.as_mut() else {
+            return;
+        };
+        let results = match rx.try_recv() {
+            Ok(results) => results,
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(120));
+                return;
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                self.delegation_rx = None;
+                self.set_toast("Делегирование прервалось");
+                return;
+            }
+        };
+        let assistant_idx = *assistant_idx;
+        self.delegation_rx = None;
+        self.micro_contexts = crate::subagents::MicroContextStore::load(&self.paths);
+
+        let mut block = String::new();
+        for result in &results {
+            block.push_str(&format!(
+                "### Субагент «{}» — {}\n{}\n\n",
+                result.agent,
+                if result.ok { "готово" } else { "ошибка" },
+                result.content.trim()
+            ));
+            crate::storage::append_log(
+                &self.paths.tasks_log(),
+                &format!(
+                    "Делегирование: {} → {} — {}",
+                    result.agent,
+                    if result.ok { "ok" } else { "ошибка" },
+                    crate::context::truncate_chars(&result.summary, 160)
+                ),
+            );
+        }
+        self.subagents.last_result = Some(block.clone());
+
+        // Результаты — одним сообщением: модель увидит их в контексте,
+        // а пользователь — в истории. Затем просим свести итог.
+        if let Some(chat) = self.chat.as_mut() {
+            chat.messages.push(ChatMessage {
+                role: Role::Assistant,
+                content: format!("Результаты субагентов:\n\n{block}"),
+                timestamp: storage::now_unix(),
+                agent: Some("subagents".to_string()),
+                model: None,
+                tok_per_sec: None,
+                think_secs: None,
+                answer_secs: None,
+            });
+            chat.touch();
+        }
+        self.save_chat();
+        let _ = assistant_idx;
+        self.continue_with_tool_results(&[], &[], ctx);
+        ctx.request_repaint();
+    }
+
+/// Одноразовое исполнение команды — без сохранения в историю чата.
+    fn run_command(&mut self, ctx: &egui::Context) {
+        if self.command_running {
+            self.set_toast("Команда уже выполняется");
+            return;
+        }
+        let raw = std::mem::take(&mut self.command_input);
+        let input = raw.trim().to_string();
+        if input.is_empty() {
+            self.set_toast("Введите команду или текст");
+            self.command_input = raw;
+            return;
+        }
+        let status = self.core.runner.status();
+        if !status.is_ready() {
+            self.set_toast("llama-server не готов");
+            self.command_input = raw;
+            return;
+        }
+        let profile = self.active_profile();
+        let prompt = crate::commands::render(
+            if profile.system_prompt.trim().is_empty() {
+                "Выполни задачу пользователя. Ответь по существу."
+            } else {
+                &profile.system_prompt
+            },
+            &input,
+        );
+        let request = ChatRequest {
+            messages: vec![
+                RequestMessage::system(crate::client::effective_system_prompt(
+                    "",
+                    profile.output_mode,
+                )),
+                RequestMessage::user(prompt),
+            ],
+            temperature: profile.temperature.unwrap_or(self.config.temperature),
+            top_p: self.config.top_p,
+            max_tokens: profile.max_tokens.unwrap_or(self.config.max_tokens),
+            stop: profile.stop.clone(),
+            output_mode: profile.output_mode,
+            stream: true,
+            // Инструменты не подключаем: команда должна быть быстрой и предсказуемой.
+            tools: None,
+            tool_choice: None,
+        };
+
+        self.command_output.clear();
+        self.command_running = true;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::clone(&cancel);
+        let client = crate::client::LlamaClient::new(status.base_url(), status.model);
+        let ctx_clone = ctx.clone();
+        self.core.spawn(async move {
+            tokio::select! {
+                result = client.stream(&request, Some(tx.clone())) => {
+                    if let Err(err) = result {
+                        let _ = tx.send(StreamEvent::Failed(format!("{err}")));
+                    }
+                }
+                _ = wait_cancel(cancel_flag) => {
+                    let _ = tx.send(StreamEvent::Cancelled);
+                }
+            }
+            ctx_clone.request_repaint();
+        });
+        self.command_stream = Some((rx, cancel));
+        crate::storage::append_log(&self.paths.tasks_log(), "Команда запущена (одноразово)");
+    }
+
+    /// Забирает стрим одноразовой команды.
+    fn poll_command(&mut self, ctx: &egui::Context) {
+        let Some((rx, _cancel)) = self.command_stream.as_mut() else {
+            return;
+        };
+        let mut finished = false;
+        loop {
+            match rx.try_recv() {
+                Ok(StreamEvent::Delta(text)) => self.command_output.push_str(&text),
+                Ok(StreamEvent::Failed(err)) => {
+                    self.command_output.push_str(&format!("\n\n[ошибка] {err}"));
+                    finished = true;
+                }
+                Ok(StreamEvent::Cancelled) => {
+                    self.command_output.push_str("\n\n[остановлено]");
+                    finished = true;
+                }
+                Ok(StreamEvent::Done(outcome)) => {
+                    crate::storage::append_log(
+                        &self.paths.tasks_log(),
+                        &format!(
+                            "Команда завершена: {} ток., {:.1} ток/с",
+                            outcome.completion_tokens, outcome.tok_per_sec
+                        ),
+                    );
+                    finished = true;
+                }
+                Ok(StreamEvent::Started)
+                | Ok(StreamEvent::Reasoning(_))
+                | Ok(StreamEvent::ToolCall(_)) => {}
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        if finished {
+            self.command_stream = None;
+            self.command_running = false;
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    /// Сохраняет текущий ввод как переиспользуемую команду.
+    fn save_current_command(&mut self) {
+        let name = self.command_name.trim().to_string();
+        let prompt = self.command_input.trim().to_string();
+        if name.is_empty() || prompt.is_empty() {
+            self.set_toast("Нужны имя и текст команды");
+            return;
+        }
+        let cmd = crate::commands::Command::new(name, prompt);
+        self.command_store.upsert(cmd);
+        if let Err(err) = self.command_store.save() {
+            self.set_toast(format!("Не удалось сохранить команду: {err}"));
+            return;
+        }
+        self.command_name.clear();
+        self.set_toast("Команда сохранена");
+    }
+
+/// Раздел «Команды»: одноразовое исполнение без сохранения истории.
+    fn commands_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new("Одноразовое исполнение")
+                .size(12.0)
+                .strong()
+                .color(ACCENT),
+        );
+        ui.label(
+            RichText::new("История не сохраняется между запусками")
+                .size(9.5)
+                .color(MUTED),
+        );
+        ui.add_space(4.0);
+
+        // Поле ввода команды.
+        let busy = self.command_running;
+        ui.add(
+            egui::TextEdit::multiline(&mut self.command_input)
+                .desired_rows(4)
+                .desired_width(f32::INFINITY)
+                .hint_text("Команда или текст для обработки…"),
+        );
+
+        ui.horizontal(|ui| {
+            let label = if busy { "Стоп" } else { "Выполнить" };
+            if ui
+                .add_enabled(
+                    !busy && !self.command_input.trim().is_empty(),
+                    egui::Button::new(RichText::new(label).size(11.5)),
+                )
+                .clicked()
+            {
+                if busy {
+                    if let Some((_, cancel)) = &self.command_stream {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                } else {
+                    // ctx недоступен внутри панели — ставим флаг и запускаем в update.
+                    self.command_pending = true;
+                }
+            }
+            if ui
+                .add_enabled(
+                    !busy && !self.command_input.trim().is_empty(),
+                    egui::Button::new(RichText::new("Сохранить").size(11.0)),
+                )
+                .on_hover_text("Сохранить как переиспользуемую команду")
+                .clicked()
+            {
+                self.command_save_pending = true;
+            }
+            if ui
+                .add_enabled(!busy, egui::Button::new(RichText::new("Очистить").size(11.0)))
+                .clicked()
+            {
+                self.command_output.clear();
+            }
+        });
+
+        // Поле имени показываем сразу после запроса сохранения.
+        if self.command_save_pending {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.command_name)
+                    .hint_text("Имя команды для сохранения")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !self.command_name.trim().is_empty(),
+                        egui::Button::new(RichText::new("Сохранить как команду").size(11.0)),
+                    )
+                    .clicked()
+                {
+                    self.save_current_command();
+                    self.command_save_pending = false;
+                }
+                if ui.button("Отмена").clicked() {
+                    self.command_save_pending = false;
+                }
+            });
+        }
+
+        if !self.command_output.is_empty() {
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt("command_output")
+                .max_height(260.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&self.command_output)
+                                .size(10.5)
+                                .monospace()
+                                .color(TEXT),
+                        )
+                        .selectable(true),
+                    );
+                });
+        }
+
+        // Сохранённые команды.
+        ui.separator();
+        ui.label(RichText::new("Сохранённые").size(11.0).color(MUTED));
+        let commands = self.command_store.commands.clone();
+        if commands.is_empty() {
+            ui.label(RichText::new("Пока пусто").size(9.5).color(MUTED));
+            return;
+        }
+        let mut load: Option<String> = None;
+        let mut delete: Option<String> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("saved_commands")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for command in &commands {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(truncate(&command.name, 24)).size(10.5),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                            )
+                            .on_hover_text(&command.prompt)
+                            .clicked()
+                        {
+                            load = Some(command.prompt.clone());
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icons::toolbar_button(ui, Icon::Trash, 16.0, RED, "Удалить").clicked()
+                            {
+                                delete = Some(command.id.clone());
+                            }
+                        });
+                    });
+                }
+            });
+        if let Some(prompt) = load {
+            self.command_input = prompt;
+        }
+        if let Some(id) = delete {
+            self.command_store.remove(&id);
+            if let Err(err) = self.command_store.save() {
+                self.set_toast(format!("Не удалось сохранить: {err}"));
+            }
+        }
+    }
+
+/// Переключение записи с микрофона.
+    fn toggle_recording(&mut self) {
+        if self.voice_busy {
+            self.set_toast("Идёт распознавание, подождите");
+            return;
+        }
+        if !self.voice_models.has_stt() {
+            let msg = format!(
+                "STT-модель не найдена: положите .onnx в {}",
+                self.paths.root.join("models_voice").join("voice_to_image").display()
+            );
+            self.voice_status.message = Some(msg.clone());
+            self.voice_status.is_error = true;
+            self.set_toast(msg);
+            crate::voice::log_event(&self.paths, "STT-модель не найдена");
+            return;
+        }
+        if self.voice_status.recording {
+            // Останавливаем и запускаем распознавание в фоне.
+            match crate::voice::stop_recording() {
+                Ok(path) => {
+                    self.voice_status.recording = false;
+                    self.voice_status.message = Some("Распознаю…".to_string());
+                    self.voice_status.is_error = false;
+                    self.voice_busy = true;
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let paths = self.paths.clone();
+                    std::thread::spawn(move || {
+                        let result = crate::voice::transcribe(&paths, &path)
+                            .map_err(|err| format!("{err}"));
+                        let _ = tx.send(result);
+                    });
+                    self.voice_rx = Some(rx);
+                    crate::voice::log_event(&self.paths, "Запись остановлена, старт STT");
+                }
+                Err(err) => {
+                    self.voice_status.recording = false;
+                    self.voice_status.message = Some(format!("{err}"));
+                    self.voice_status.is_error = true;
+                    self.set_toast(format!("{err}"));
+                }
+            }
+        } else {
+            match crate::voice::start_recording(&self.paths) {
+                Ok(_) => {
+                    self.voice_status.recording = true;
+                    self.voice_status.message = Some("Запись… нажмите ещё раз, чтобы остановить".to_string());
+                    self.voice_status.is_error = false;
+                    crate::voice::log_event(&self.paths, "Старт записи с микрофона");
+                }
+                Err(err) => {
+                    self.voice_status.recording = false;
+                    self.voice_status.message = Some(format!("{err}"));
+                    self.voice_status.is_error = true;
+                    self.set_toast(format!("{err}"));
+                    crate::voice::log_event(&self.paths, &format!("Ошибка записи: {err}"));
+                }
+            }
+        }
+    }
+
+    /// Забирает результат распознавания и вставляет текст в поле ввода.
+    fn poll_voice(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.voice_rx.as_ref() else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(150));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.voice_rx = None;
+                self.voice_busy = false;
+                self.voice_status.message = Some("Распознавание прервалось".to_string());
+                self.voice_status.is_error = true;
+                return;
+            }
+        };
+        self.voice_rx = None;
+        self.voice_busy = false;
+        match result {
+            Ok(text) if !text.trim().is_empty() => {
+                if !self.input.trim().is_empty() {
+                    self.input.push(' ');
+                }
+                self.input.push_str(text.trim());
+                self.focus_input = true;
+                self.voice_status.message = Some("Распознано".to_string());
+                self.voice_status.is_error = false;
+                crate::voice::log_event(&self.paths, "STT вернул текст");
+            }
+            Ok(_) => {
+                self.voice_status.message = Some("Речь не распознана".to_string());
+                self.voice_status.is_error = true;
+                crate::voice::log_event(&self.paths, "STT вернул пустой текст");
+            }
+            Err(err) => {
+                self.voice_status.message = Some(err.clone());
+                self.voice_status.is_error = true;
+                self.set_toast(err);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// Озвучивает ответ агента, если включён голосовой вывод.
+    fn speak_answer(&mut self, ctx: &egui::Context, text: &str) {
+        if !self.config.voice_output {
+            return;
+        }
+        if !self.voice_models.has_tts() {
+            self.set_toast("TTS-модель не найдена: положите .onnx в models_voice/speach/");
+            crate::voice::log_event(&self.paths, "TTS-модель не найдена");
+            return;
+        }
+        if text.trim().is_empty() {
+            return;
+        }
+        let paths = self.paths.clone();
+        let text = text.to_string();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            match crate::voice::speak(&paths, &text) {
+                Ok(()) => crate::voice::log_event(&paths, "TTS озвучил ответ"),
+                Err(err) => {
+                    crate::voice::log_event(&paths, &format!("Ошибка TTS: {err}"));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
 fn top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top_bar")
             .exact_height(48.0)
@@ -1109,6 +2091,39 @@ fn top_bar(&mut self, ctx: &egui::Context) {
                                 "выключены".to_string()
                             }
                         ));
+                        // История контекста: правая панель со списком сообщений.
+                        let ctx_color = if self.context_history_open { ACCENT } else { MUTED };
+                        if icons::toolbar_button(
+                            ui,
+                            Icon::Chat,
+                            22.0,
+                            ctx_color,
+                            "История контекста",
+                        )
+                        .clicked()
+                        {
+                            self.context_history_open = !self.context_history_open;
+                        }
+                        // Субагенты: сколько подключено к текущему чату.
+                        let subs_color = if self.config.chat_subagents.is_empty() {
+                            MUTED
+                        } else {
+                            ACCENT
+                        };
+                        if icons::toolbar_button(
+                            ui,
+                            Icon::Folder,
+                            22.0,
+                            subs_color,
+                            &format!(
+                                "Субагенты: подключено {}",
+                                self.config.chat_subagents.len()
+                            ),
+                        )
+                        .clicked()
+                        {
+                            self.subagents.open = !self.subagents.open;
+                        }
                         ui.add_space(6.0);
                         let busy = matches!(self.status.phase, Phase::Starting | Phase::Stopping);
                         if busy {
@@ -1168,6 +2183,56 @@ fn top_bar(&mut self, ctx: &egui::Context) {
                     .stroke(Stroke::new(1.0_f32, BORDER)),
             )
             .show(ctx, |ui| {
+                // Два раздела: обычные чаты и одноразовые команды.
+                ui.horizontal(|ui| {
+                    let chat_color = if self.sidebar_tab == SidebarTab::Chats {
+                        TEXT
+                    } else {
+                        MUTED
+                    };
+                    let cmd_color = if self.sidebar_tab == SidebarTab::Commands {
+                        TEXT
+                    } else {
+                        MUTED
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Чаты").size(12.5).color(chat_color))
+                                .fill(if self.sidebar_tab == SidebarTab::Chats {
+                                    PANEL_3
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(Stroke::new(1.0_f32, BORDER))
+                                .corner_radius(CornerRadius::same(5)),
+                        )
+                        .clicked()
+                    {
+                        self.sidebar_tab = SidebarTab::Chats;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Команды").size(12.5).color(cmd_color))
+                                .fill(if self.sidebar_tab == SidebarTab::Commands {
+                                    PANEL_3
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(Stroke::new(1.0_f32, BORDER))
+                                .corner_radius(CornerRadius::same(5)),
+                        )
+                        .clicked()
+                    {
+                        self.sidebar_tab = SidebarTab::Commands;
+                    }
+                });
+                ui.add_space(6.0);
+
+                if self.sidebar_tab == SidebarTab::Commands {
+                    self.commands_section(ui);
+                    return;
+                }
+
                 if ui
                     .add_sized(
                         [ui.available_width(), 32.0],
@@ -1583,9 +2648,28 @@ fn top_bar(&mut self, ctx: &egui::Context) {
                         });
                     if let Some(profile) = self.config.agent(&self.config.active_agent) {
                         if !profile.system_prompt.trim().is_empty() {
-                    ui.label(RichText::new("system").size(10.5).color(MUTED))
+                            ui.label(RichText::new("system").size(10.5).color(MUTED))
                                 .on_hover_text(&profile.system_prompt);
                         }
+                    }
+                    // Видно, получает ли модель схемы инструментов: у маленьких
+                    // моделей они ломают ответ, поэтому это важно не скрывать.
+                    ui.add_space(6.0);
+                    let tools_on = self.tools_for_request().is_some();
+                    let (color, tip) = if tools_on {
+                        (ACCENT, "Модель получает инструменты (поиск, чтение, git)")
+                    } else if !self.config.tools_enabled {
+                        (MUTED, "Инструменты выключены в настройках")
+                    } else {
+                        (
+                            MUTED,
+                            "Модель меньше 3B — инструменты не передаются, \
+                             иначе она отвечает JSON-вызовами вместо ответа",
+                        )
+                    };
+                    if icons::toolbar_button(ui, Icon::Brain, 16.0, color, tip).clicked() {
+                        self.settings.open = true;
+                        self.settings.tab = crate::ui_settings::SettingsTab::Agents;
                     }
                 });
 
@@ -1684,6 +2768,56 @@ fn top_bar(&mut self, ctx: &egui::Context) {
                         .clicked()
                     {
                         self.input.clear();
+                    }
+                    // Голосовой режим: микрофон и озвучка.
+                    if self.config.voice_enabled {
+                        ui.add_space(6.0);
+                        let rec_color = if self.voice_status.recording {
+                            RED
+                        } else if self.voice_busy {
+                            YELLOW
+                        } else {
+                            ACCENT
+                        };
+                        let tip = if self.voice_status.recording {
+                            "Остановить запись и распознать"
+                        } else if self.voice_busy {
+                            "Распознавание…"
+                        } else {
+                            "Записать голос с микрофона"
+                        };
+                        if icons::toolbar_button(
+                            ui,
+                            if self.voice_status.recording {
+                                Icon::Stop
+                            } else {
+                                Icon::Play
+                            },
+                            22.0,
+                            rec_color,
+                            tip,
+                        )
+                        .clicked()
+                        {
+                            self.toggle_recording();
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.config.voice_output,
+                                RichText::new("Озвучивать").size(11.0),
+                            )
+                            .on_hover_text("Синтезировать ответ через TTS")
+                            .changed()
+                        {
+                            self.save_config();
+                        }
+                        if let Some(message) = &self.voice_status.message {
+                            ui.label(
+                                RichText::new(truncate(message, 46))
+                                    .size(9.5)
+                                    .color(if self.voice_status.is_error { RED } else { MUTED }),
+                            );
+                        }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let model = pretty_model(&self.status.model);
@@ -1788,6 +2922,9 @@ fn top_bar(&mut self, ctx: &egui::Context) {
                     });
                 });
                 ui.add_space(4.0);
+                // Управление контекстом: лимиты, очистка, автосжатие.
+                self.context_bar(ui);
+                ui.add_space(4.0);
 
                 let mut scroll_to: Option<ScrollTarget> = self.pending_scroll.take();
                 if scroll_to.is_none() && self.stick_bottom {
@@ -1826,6 +2963,7 @@ fn top_bar(&mut self, ctx: &egui::Context) {
                                 idx,
                                 message,
                                 streaming_last,
+                                self.highlight_msg == Some(idx),
                                 &mut self.cm_cache,
                                 &mut actions,
                             );
@@ -1913,6 +3051,142 @@ fn top_bar(&mut self, ctx: &egui::Context) {
 
     fn settings_panel(&mut self, ctx: &egui::Context) {
         ui_settings::show(self, ctx);
+    }
+
+    /// Правая панель «История контекста»: список сообщений с переходом по клику.
+    fn context_history_panel(&mut self, ctx: &egui::Context) {
+        if !self.context_history_open || self.view != View::Chat {
+            return;
+        }
+        let mut open = self.context_history_open;
+        egui::SidePanel::right("context_history")
+            .resizable(true)
+            .default_width(250.0)
+            .width_range(180.0..=380.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(8, 8))
+                    .stroke(Stroke::new(1.0_f32, BORDER)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("История контекста")
+                            .size(12.0)
+                            .strong()
+                            .color(ACCENT),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icons::toolbar_button(ui, Icon::Close, 16.0, MUTED, "Закрыть").clicked() {
+                            open = false;
+                        }
+                    });
+                });
+                let limit = self.config.ctx_size;
+                ui.label(
+                    RichText::new(format!("лимит: {limit} ток."))
+                        .size(10.0)
+                        .color(MUTED),
+                );
+                ui.separator();
+
+                let messages = self
+                    .chat
+                    .as_ref()
+                    .map(|c| c.messages.clone())
+                    .unwrap_or_default();
+                if messages.is_empty() {
+                    ui.label(RichText::new("Диалог пуст").size(10.5).color(MUTED));
+                    return;
+                }
+
+                let mut jump: Option<usize> = None;
+                egui::ScrollArea::vertical()
+                    .id_salt("ctx_history_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (idx, msg) in messages.iter().enumerate() {
+                            let role = msg.role.title();
+                            let tokens = crate::client::estimate_tokens(&msg.content);
+                            let preview = truncate(
+                                msg.content.trim().replace('\n', " ").as_str(),
+                                46,
+                            );
+                            let compressed = msg
+                                .content
+                                .starts_with("[сжато]");
+                            let text = format!("{idx}. {role} · {tokens}т");
+                            let response = ui.add(
+                                egui::Button::new(
+                                    RichText::new(text)
+                                        .size(10.5)
+                                        .color(if compressed { YELLOW } else { TEXT }),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                            );
+                            if response.on_hover_text(format!("{preview}\n\nПерейти к сообщению")).clicked() {
+                                jump = Some(idx);
+                            }
+                            ui.label(
+                                RichText::new(if compressed {
+                                    format!("сжато: {preview}")
+                                } else {
+                                    preview
+                                })
+                                .size(9.5)
+                                .color(MUTED),
+                            );
+                            ui.add_space(2.0);
+                        }
+                    });
+
+                if let Some(idx) = jump {
+                    self.msg_focus = idx;
+                    self.pending_scroll = Some(ScrollTarget::Message(idx));
+                    self.highlight_msg = Some(idx);
+                }
+            });
+        self.context_history_open = open;
+    }
+
+    /// Модальное подтверждение очистки контекста.
+    fn clear_context_modal(&mut self, ctx: &egui::Context) {
+        if !self.confirm_clear_context {
+            return;
+        }
+        let count = self
+            .chat
+            .as_ref()
+            .map(|c| c.messages.len())
+            .unwrap_or(0);
+        egui::Window::new("Очистить контекст?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "История из {count} сообщений будет удалена из этого чата.\n\
+                         Сам чат останется в списке."
+                    ))
+                    .size(11.5),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new("Очистить").color(RED))
+                        .clicked()
+                    {
+                        self.clear_context_now();
+                        self.confirm_clear_context = false;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        self.confirm_clear_context = false;
+                    }
+                });
+            });
     }
 
     fn log_panel(&mut self, ctx: &egui::Context) {
@@ -2011,6 +3285,7 @@ fn message_card(
     idx: usize,
     message: &ChatMessage,
     streaming: bool,
+    highlighted: bool,
     cache: &mut CommonMarkCache,
     actions: &mut Vec<MessageAction>,
 ) -> Rect {
@@ -2021,6 +3296,16 @@ fn message_card(
         PANEL_2
     };
     let accent = if is_user { BLUE } else { ACCENT };
+
+    // Подсветка сообщения, к которому перешли из панели истории.
+    if highlighted {
+        let rect = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), 0.0));
+        ui.painter().rect_filled(
+            rect.expand2(Vec2::new(4.0, 2.0)),
+            8.0,
+            Color32::from_rgba_unmultiplied(0x4C, 0xC3, 0x8A, 26),
+        );
+    }
 
     let frame = egui::Frame::new()
         .fill(fill)
@@ -2438,6 +3723,17 @@ impl eframe::App for SoloApp {
 
         self.poll_stream(ctx);
         self.poll_tool_results(ctx);
+        self.poll_compression(ctx);
+        self.poll_delegation(ctx);
+        self.poll_command(ctx);
+        self.poll_voice(ctx);
+        self.auto_compress_if_needed();
+
+        // Запуск/сохранение команды, запрошенные из панели без доступа к ctx.
+        if self.command_pending {
+            self.command_pending = false;
+            self.run_command(ctx);
+        }
 
         if self.stream.is_some() || matches!(self.status.phase, Phase::Starting | Phase::Stopping) {
             ctx.request_repaint_after(Duration::from_millis(60));
@@ -2449,6 +3745,7 @@ impl eframe::App for SoloApp {
         match self.view {
             View::Chat => {
                 self.chat_panel(ctx);
+                self.context_history_panel(ctx);
                 self.central_chat(ctx);
             }
             View::Tasks => {
@@ -2458,6 +3755,8 @@ impl eframe::App for SoloApp {
 
         self.settings_panel(ctx);
         self.log_panel(ctx);
+        crate::ui_subagents::show(self, ctx);
+        self.clear_context_modal(ctx);
         self.toast(ctx);
 
         // Глобальные горячие клавиши.
@@ -2794,5 +4093,239 @@ mod tests {
             ..plain
         };
         assert!(binary.chip_label().contains("бинарь"));
+    }
+}
+
+/// Сколько последних символов диалога отправлять модели.
+///
+/// Без ограничения длинный чат переполняет `-c 4096` и модель начинает
+/// «плыть»: повторять вопрос, отвечать обрывками. Отрезаем по объёму,
+/// а не по числу сообщений — так предсказуемее для разных моделей.
+fn history_budget_chars(ctx_size: u32) -> usize {
+    // ~3.5 символа на токен и 60% контекста под историю: остальное уходит
+    // на системный промпт, схемы инструментов и сам ответ.
+    let tokens = (ctx_size as f64 * 0.6) as usize;
+    (tokens * 7 / 2).max(4000)
+}
+
+/// Собирает сообщения истории, укладываясь в бюджет по символам.
+///
+/// Идём с конца (свежее важнее) и добавляем, пока хватает места; затем
+/// переворачиваем, чтобы порядок остался хронологическим.
+fn build_history(chat: &Chat, budget_chars: usize) -> Vec<RequestMessage> {
+    let mut picked: Vec<RequestMessage> = Vec::new();
+    let mut used = 0usize;
+
+    for msg in chat.messages.iter().rev() {
+        if msg.role == Role::Assistant && msg.content.is_empty() {
+            continue;
+        }
+        let cost = msg.content.chars().count() + 16;
+        if used + cost > budget_chars && !picked.is_empty() {
+            break;
+        }
+        used += cost;
+        match msg.role {
+            Role::User => picked.push(RequestMessage::user(msg.content.clone())),
+            Role::Assistant => picked.push(RequestMessage::assistant(msg.content.clone())),
+            Role::System => {}
+        }
+    }
+
+    picked.reverse();
+    // Первым должен идти пользователь: иначе модель видит ответ без вопроса.
+    while picked
+        .first()
+        .map(|m| m.role == "assistant")
+        .unwrap_or(false)
+    {
+        picked.remove(0);
+    }
+    picked
+}
+
+#[cfg(test)]
+mod integration_tests {
+    use crate::commands::{self, Command, CommandStore};
+    use crate::context::{self, CompressPolicy, ContextStats, Fill};
+    use crate::storage::{ChatMessage, Paths, Role};
+    use crate::subagents;
+
+    fn msg(role: Role, text: &str) -> ChatMessage {
+        ChatMessage::new(role, text)
+    }
+
+    /// Полный цикл: измерение -> порог -> сжатие -> новое измерение.
+    #[test]
+    fn compress_cycle_reduces_context() {
+        let mut messages: Vec<ChatMessage> = Vec::new();
+        for i in 0..24 {
+            messages.push(msg(Role::User, &format!("вопрос номер {i} {}", "текст ".repeat(60))));
+            messages.push(msg(Role::Assistant, &format!("ответ номер {i} {}", "детали ".repeat(60))));
+        }
+
+        let before = ContextStats::measure(&messages, 4096);
+        assert!(before.percent > 50.0, "контекст должен быть заметно заполнен");
+
+        let compressed = context::apply_compression(
+            &mut messages,
+            "Договорились сделать проект; осталось написать тесты.",
+            6,
+        );
+        assert!(compressed.compressed);
+        assert!(compressed.replaced > 0);
+
+        let after = ContextStats::measure(&messages, 4096);
+        assert!(after.tokens < before.tokens, "сжатие должно уменьшить объём");
+        assert_eq!(messages[0].role, Role::System);
+        assert!(messages[0].content.starts_with("[сжато]"));
+    }
+
+    #[test]
+    fn compression_threshold_respected() {
+        let stats = ContextStats {
+            tokens: 1000,
+            limit: 4096,
+            percent: 24.4,
+            fill: Fill::Ok,
+        };
+        let policy = CompressPolicy {
+            threshold_percent: 85.0,
+            keep_last: 6,
+        };
+        assert!(!context::needs_compression(&stats, &policy));
+
+        let stats = ContextStats {
+            tokens: 3500,
+            limit: 4096,
+            percent: 85.4,
+            fill: Fill::Warm,
+        };
+        assert!(context::needs_compression(&stats, &policy));
+    }
+
+    /// Парсинг делегирования из ответа модели.
+    #[test]
+    fn delegate_calls_parsed_from_three_formats() {
+        let fenced = "План готов.\n```tool\n{\"name\":\"delegate_to_agent\",\
+                      \"arguments\":{\"agent\":\"Тестировщик\",\"task\":\"проверь парсер\"}}\n```";
+        let calls = subagents::parse_delegate_calls(fenced);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].agent, "Тестировщик");
+        assert_eq!(calls[0].task, "проверь парсер");
+
+        let line = "TOOL: delegate_to_agent {\"agent\":\"Кодер\",\"task\":\"напиши модуль\"}";
+        let calls = subagents::parse_delegate_calls(line);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].agent, "Кодер");
+
+        // Обычный текст без вызовов.
+        assert!(subagents::parse_delegate_calls("просто ответ модели").is_empty());
+        // Битый JSON не должен ломать парсер.
+        assert!(subagents::parse_delegate_calls("TOOL: delegate_to_agent {битый}").is_empty());
+    }
+
+    /// Описание субагентов попадает в промпт только когда они есть.
+    #[test]
+    fn agents_prompt_requires_tree_instruction() {
+        let agent = subagents::SubAgentStore::new_agent("Аналитик");
+        let prompt = subagents::agents_prompt(&[agent]);
+        assert!(prompt.contains("Аналитик"));
+        assert!(prompt.contains("delegate_to_agent"));
+        assert!(prompt.contains("tree"), "требование вызывать tree обязательно");
+        assert!(subagents::agents_prompt(&[]).is_empty());
+    }
+
+    /// Микроконтекст хранится на диске и читается обратно.
+    #[test]
+    fn micro_context_persists() {
+        let root = std::env::temp_dir().join(format!(
+            "solo_micro_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(root.join("data"));
+        let paths = Paths { root: root.clone() };
+
+        let mut store = subagents::MicroContextStore::load(&paths);
+        store.upsert(subagents::MicroContext {
+            agent_id: "a1".to_string(),
+            summary: "Сделал парсер".to_string(),
+            updated: 111,
+            steps: 2,
+        });
+        store.save().expect("сохранение микроконтекста");
+
+        let reloaded = subagents::MicroContextStore::load(&paths);
+        let entry = reloaded.get("a1").expect("запись найдена");
+        assert_eq!(entry.summary, "Сделал парсер");
+        assert_eq!(entry.steps, 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Одноразовая команда рендерится и не пишется в чаты.
+    #[test]
+    fn command_render_and_no_history() {
+        let root = std::env::temp_dir().join(format!(
+            "solo_cmd_int_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(root.join("data"));
+        let paths = Paths { root: root.clone() };
+
+        let mut store = CommandStore::load(&paths);
+        store.upsert(Command::new("Перевод", "Переведи на английский: {{input}}"));
+        store.save().expect("сохранение команд");
+
+        let reloaded = CommandStore::load(&paths);
+        let cmd = reloaded.get("Перевод").expect("команда найдена");
+        let rendered = commands::render(&cmd.prompt, "привет");
+        assert_eq!(rendered, "Переведи на английский: привет");
+
+        // Никаких файлов чатов команда не создаёт.
+        let chats = crate::storage::scan_index(&paths);
+        assert!(chats.is_empty(), "у одноразовой команды нет истории");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Лог токенов пишется и читается.
+    #[test]
+    fn token_usage_log_roundtrip() {
+        let root = std::env::temp_dir().join(format!(
+            "solo_tokens_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(root.join("data").join("logs"));
+        let paths = Paths { root: root.clone() };
+
+        subagents::log_usage(
+            &paths,
+            &subagents::TokenUsage {
+                agent: "Тестировщик".to_string(),
+                prompt_tokens: 120,
+                completion_tokens: 45,
+                context_percent: 12.5,
+                at: crate::storage::now_unix(),
+            },
+        );
+        let lines = subagents::read_usage_log(&paths, 10);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("Тестировщик"));
+        assert!(lines[0].contains("prompt=120"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

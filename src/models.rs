@@ -28,6 +28,26 @@ impl ModelEntry {
         self.total > 1
     }
 
+    /// Размер модели в миллиардах параметров, если он есть в имени файла.
+    ///
+    /// Нужен, чтобы не скармливать крошечным моделям (0.5B–1.5B) схемы
+    /// инструментов: они начинают отвечать JSON-вызовами вместо ответа.
+    pub fn param_billions(&self) -> Option<f32> {
+        parse_params(&self.name)
+    }
+
+    /// Достаточно ли модель крупная для вызова инструментов.
+    ///
+    /// Порог намеренно консервативный: инструменты требуют понимания схемы,
+    /// и всё, что меньше 3B, обычно ломается в поток JSON.
+    pub fn supports_tools(&self) -> bool {
+        match self.param_billions() {
+            Some(b) => b >= 3.0,
+            // Размер неизвестен — не отнимаем возможность, решает пользователь.
+            None => true,
+        }
+    }
+
     /// Есть ли отдельный mmproj (мультимодальность).
     pub fn has_mmproj(&self) -> bool {
         self.mmproj.is_some()
@@ -45,6 +65,38 @@ impl ModelEntry {
         }
     }
 
+}
+
+/// Достаёт размер модели из имени: `qwen2.5-coder-0.5b-...` → 0.5.
+///
+/// Понимает варианты `0.5b`, `7B`, `32b`, а также `4x7b` (берём один эксперт).
+fn parse_params(file_name: &str) -> Option<f32> {
+    let lower = file_name.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut best: Option<f32> = None;
+
+    let mut idx = 0;
+    while idx < bytes.len() {
+        // Ищем позицию, где начинается число, за которым идёт 'b'.
+        let start = idx;
+        while idx < bytes.len() && (bytes[idx].is_ascii_digit() || bytes[idx] == b'.') {
+            idx += 1;
+        }
+        if idx > start && idx < bytes.len() && bytes[idx] == b'b' {
+            let after_ok = idx + 1 >= bytes.len()
+                || !bytes[idx + 1].is_ascii_alphanumeric();
+            if after_ok {
+                if let Ok(value) = lower[start..idx].parse::<f32>() {
+                    // Предпочитаем первое осмысленное значение (0.5b, 7b).
+                    if best.is_none() {
+                        best = Some(value);
+                    }
+                }
+            }
+        }
+        idx += 1;
+    }
+    best
 }
 
 /// Похоже ли имя на проектор мультимодальной модели (`mmproj-*.gguf`).
@@ -325,4 +377,35 @@ mod tests {
         // Имена не совпали, но проектор один — привязываем к единственной модели.
         assert!(models[0].has_mmproj());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_param_size_from_name() {
+        assert_eq!(parse_params("qwen2.5-coder-0.5b-instruct-q4_k_m.gguf"), Some(0.5));
+        assert_eq!(parse_params("qwen3.5-4b-sompoa-q4_k_m.gguf"), Some(4.0));
+        assert_eq!(parse_params("gemma-4-12b-it-qat-q4_0.gguf"), Some(12.0));
+        assert_eq!(parse_params("DeepSeek-R1-32B-Q4.gguf"), Some(32.0));
+        // Не должно ловить случайные «b» в словах.
+        assert_eq!(parse_params("broken-model.gguf"), None);
+    }
+
+    #[test]
+    fn small_models_do_not_support_tools() {
+        let small = ModelEntry {
+            name: "qwen2.5-coder-0.5b-instruct-q4_k_m.gguf".into(),
+            shards: vec![], size: 0, total: 1, complete: true, mmproj: None,
+        };
+        assert!(!small.supports_tools(), "0.5B не должна получать tools");
+
+        let big = ModelEntry {
+            name: "qwen3.5-4b-sompoa-q4_k_m.gguf".into(),
+            shards: vec![], size: 0, total: 1, complete: true, mmproj: None,
+        };
+        assert!(big.supports_tools(), "4B может");
+
+        let unknown = ModelEntry {
+            name: "unknown-model.gguf".into(),
+            shards: vec![], size: 0, total: 1, complete: true, mmproj: None,
+        };
+        assert!(unknown.supports_tools(), "размер неизвестен — не запрещаем");
     }

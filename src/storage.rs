@@ -288,24 +288,90 @@ impl Paths {
         self.chats_dir().join(format!("{id}.json"))
     }
 
-    /// Создаёт всю структуру папок `./data/` и встроенные инструменты в `./tools/`.
+    /// Создаёт всю структуру папок вокруг `solo.exe`.
+    ///
+    /// Портативный контракт: положил `solo.exe` в пустую папку — и после первого
+    /// запуска вокруг него появляется рабочая структура. Ничего вне корня
+    /// приложения не создаётся.
     pub fn ensure(&self) -> std::io::Result<()> {
+        // 1. Данные приложения.
         std::fs::create_dir_all(self.chats_dir())?;
         std::fs::create_dir_all(self.logs_dir())?;
-        // models/ создаётся сама: без неё пользователю некуда положить .gguf,
-        // а «положил exe рядом — и всё работает» — главное обещание Solo.
+        std::fs::create_dir_all(self.voice_dir())?;
+        std::fs::create_dir_all(self.out_dir())?;
+
+        // 2. Модели и движок.
         std::fs::create_dir_all(self.models_dir())?;
-        // llama/ тоже подскажем: пустые cpu/ и gpu/ нагляднее, чем отсутствие папки.
+        let voice_root = self.voice_models_root();
+        std::fs::create_dir_all(voice_root.join("voice_to_image"))?;
+        std::fs::create_dir_all(voice_root.join("speach"))?;
         let llama_root = self.llama_root_dir();
-        if !llama_root.is_dir() {
-            let _ = std::fs::create_dir_all(llama_root.join("cpu"));
-            let _ = std::fs::create_dir_all(llama_root.join("gpu"));
-        }
+        std::fs::create_dir_all(llama_root.join("cpu"))?;
+        std::fs::create_dir_all(llama_root.join("gpu"))?;
+
+        // 3. Инструменты модели.
         let tools_dir = self.tools_dir();
         std::fs::create_dir_all(&tools_dir)?;
-        // Спецификации инструментов создаются один раз и дальше живут на диске.
         let _ = crate::tools::ensure_builtin_specs(&tools_dir);
+
+        // 4. Подсказки в папках, куда пользователь кладёт файлы.
+        write_readme_hints(self);
         Ok(())
+    }
+
+    /// Голосовые записи.
+    pub fn voice_dir(&self) -> PathBuf {
+        self.data_dir().join("voice")
+    }
+
+    /// Результаты задач по умолчанию (`data/out/`).
+    pub fn out_dir(&self) -> PathBuf {
+        self.data_dir().join("out")
+    }
+
+    /// Корень `models_voice/` с подпапками STT и TTS.
+    pub fn voice_models_root(&self) -> PathBuf {
+        resolve_asset_dir(&self.root, "models_voice")
+    }
+
+    /// Проверяет, что структура на месте и папки доступны для записи.
+    pub fn check_structure(&self) -> Vec<FolderCheck> {
+        let items: [(&str, PathBuf); 9] = [
+            ("data/", self.data_dir()),
+            ("data/chats/", self.chats_dir()),
+            ("data/logs/", self.logs_dir()),
+            ("data/voice/", self.voice_dir()),
+            ("data/out/", self.out_dir()),
+            ("models/", self.models_dir()),
+            ("models_voice/", self.voice_models_root()),
+            ("llama/", self.llama_root_dir()),
+            ("tools/", self.tools_dir()),
+        ];
+        items
+            .into_iter()
+            .map(|(label, path)| {
+                let exists = path.is_dir();
+                // Права проверяем реальной записью, а не метаданными.
+                let writable = if exists {
+                    let probe = path.join(".solo-write-test");
+                    match std::fs::write(&probe, b"x") {
+                        Ok(()) => {
+                            let _ = std::fs::remove_file(&probe);
+                            true
+                        }
+                        Err(_) => false,
+                    }
+                } else {
+                    false
+                };
+                FolderCheck {
+                    label: label.to_string(),
+                    path,
+                    exists,
+                    writable,
+                }
+            })
+            .collect()
     }
 
     /// Ищет `llama-server` для указанного бэкенда.
@@ -325,6 +391,79 @@ impl Paths {
     /// Ищет `llama-server` в корне `./llama/` (совместимость и диагностика).
     pub fn llama_server(&self) -> Option<PathBuf> {
         find_server_in(&self.llama_root_dir())
+    }
+}
+
+/// Состояние одной папки в структуре приложения.
+#[derive(Debug, Clone)]
+pub struct FolderCheck {
+    pub label: String,
+    pub path: PathBuf,
+    pub exists: bool,
+    pub writable: bool,
+}
+
+impl FolderCheck {
+    /// Короткий статус для UI и CLI.
+    pub fn status(&self) -> &'static str {
+        match (self.exists, self.writable) {
+            (true, true) => "ok",
+            (true, false) => "нет прав на запись",
+            (false, _) => "отсутствует",
+        }
+    }
+
+    pub fn is_ok(&self) -> bool {
+        self.exists && self.writable
+    }
+}
+
+/// Пишет короткие подсказки в папки, куда пользователь кладёт файлы.
+///
+/// Существующие файлы не перезаписываются: пользователь мог дописать своё.
+fn write_readme_hints(paths: &Paths) {
+    let hints: [(PathBuf, &str); 5] = [
+        (
+            paths.models_dir(),
+            "# Модели Solo\n\n\
+             Положите сюда файлы `.gguf`:\n\n\
+             - обычная модель: `qwen3.5-4b-q4_k_m.gguf`\n\
+             - многофайловая: `model-00001-of-00002.gguf` + `model-00002-of-00002.gguf`\n\
+             - мультимодальная: рядом `mmproj-<имя>.gguf`\n\n\
+             Solo найдёт их автоматически.\n",
+        ),
+        (
+            paths.llama_root_dir().join("cpu"),
+            "# Движок CPU\n\n\
+             Распакуйте сюда релиз llama.cpp для CPU:\n\
+             `llama-server` и все `.dll` / `.so` / `.dylib`.\n\n\
+             Скачать: https://github.com/ggml-org/llama.cpp/releases\n",
+        ),
+        (
+            paths.llama_root_dir().join("gpu"),
+            "# Движок GPU\n\n\
+             Сюда — сборка llama.cpp с CUDA / ROCm / Metal / Vulkan.\n\n\
+             Переключение режима: Solo → Настройки → Движок.\n",
+        ),
+        (
+            paths.voice_models_root().join("voice_to_image"),
+            "# Распознавание речи (STT)\n\n\
+             Положите сюда `.onnx`-модель распознавания речи.\n\n\
+             Для работы нужен рантайм: `tools/stt.py` + Python либо `whisper-cli`.\n",
+        ),
+        (
+            paths.voice_models_root().join("speach"),
+            "# Синтез речи (TTS)\n\n\
+             Положите сюда `.onnx`-модель синтеза речи.\n\n\
+             Для работы нужен `piper` в PATH или рядом с solo.\n",
+        ),
+    ];
+    for (dir, text) in hints {
+        let path = dir.join("README.txt");
+        if path.exists() {
+            continue;
+        }
+        let _ = std::fs::write(&path, text);
     }
 }
 
@@ -543,5 +682,149 @@ pub fn append_log(path: &Path, line: &str) {
         use chrono::Local;
         let stamp = Local::now().format("%Y-%m-%d %H:%M:%S");
         let _ = writeln!(file, "[{stamp}] {line}");
+    }
+}
+
+#[cfg(test)]
+mod fs_tests {
+    use super::*;
+
+    /// Уникальная временная папка для проверки структуры.
+    fn temp_root(tag: &str) -> PathBuf {
+        let unique = format!(
+            "solo-fs-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let _ = std::fs::create_dir_all(&root);
+        root
+    }
+
+    #[test]
+    fn ensure_creates_full_structure_around_exe() {
+        let root = temp_root("full");
+        let paths = Paths { root: root.clone() };
+
+        paths.ensure().expect("структура создаётся");
+
+        // Всё, что обязано появиться рядом с exe.
+        for dir in [
+            paths.data_dir(),
+            paths.chats_dir(),
+            paths.logs_dir(),
+            paths.voice_dir(),
+            paths.out_dir(),
+            paths.models_dir(),
+            paths.voice_models_root().join("voice_to_image"),
+            paths.voice_models_root().join("speach"),
+            paths.llama_root_dir().join("cpu"),
+            paths.llama_root_dir().join("gpu"),
+            paths.tools_dir(),
+        ] {
+            assert!(dir.is_dir(), "папка не создана: {}", dir.display());
+        }
+
+        // Подсказки в папках для пользователя.
+        assert!(paths.models_dir().join("README.txt").is_file());
+        assert!(paths.llama_root_dir().join("cpu").join("README.txt").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_is_idempotent_and_keeps_user_files() {
+        let root = temp_root("idem");
+        let paths = Paths { root: root.clone() };
+        paths.ensure().expect("первый вызов");
+
+        // Пользователь дописал своё в подсказку и положил модель.
+        let note = paths.models_dir().join("README.txt");
+        std::fs::write(&note, "мой текст").expect("запись");
+        let model = paths.models_dir().join("my-model.gguf");
+        std::fs::write(&model, b"x").expect("модель");
+
+        paths.ensure().expect("повторный вызов");
+
+        let kept = std::fs::read_to_string(&note).expect("файл цел");
+        assert_eq!(kept, "мой текст", "подсказка не перезаписана");
+        assert!(model.is_file(), "модель не удалена");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_structure_reports_missing_and_ok() {
+        let root = temp_root("check");
+        let paths = Paths { root: root.clone() };
+
+        // До ensure структуры нет.
+        let before = paths.check_structure();
+        assert!(!before.is_empty());
+        assert!(before.iter().any(|c| c.status() == "отсутствует"));
+
+        paths.ensure().expect("структура");
+        let after = paths.check_structure();
+        assert!(
+            after.iter().all(|c| c.is_ok()),
+            "после ensure все папки доступны: {:?}",
+            after
+                .iter()
+                .filter(|c| !c.is_ok())
+                .map(|c| (c.label.clone(), c.status()))
+                .collect::<Vec<_>>()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn structure_never_escapes_root() {
+        let root = temp_root("escape");
+        let paths = Paths { root: root.clone() };
+        paths.ensure().expect("структура");
+
+        // Все каталоги структуры обязаны лежать внутри корня.
+        for check in paths.check_structure() {
+            let canonical_root = std::fs::canonicalize(&root).unwrap_or(root.clone());
+            let canonical = std::fs::canonicalize(&check.path).unwrap_or(check.path.clone());
+            assert!(
+                canonical.starts_with(&canonical_root),
+                "{} находится вне корня",
+                check.path.display()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folder_check_status_strings() {
+        let ok = FolderCheck {
+            label: "a".into(),
+            path: PathBuf::from("a"),
+            exists: true,
+            writable: true,
+        };
+        assert_eq!(ok.status(), "ok");
+        assert!(ok.is_ok());
+
+        let readonly = FolderCheck {
+            exists: true,
+            writable: false,
+            ..ok.clone()
+        };
+        assert_eq!(readonly.status(), "нет прав на запись");
+        assert!(!readonly.is_ok());
+
+        let missing = FolderCheck {
+            exists: false,
+            writable: false,
+            ..ok
+        };
+        assert_eq!(missing.status(), "отсутствует");
     }
 }

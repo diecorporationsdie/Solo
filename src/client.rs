@@ -548,6 +548,15 @@ pub fn effective_system_prompt(system: &str, mode: OutputMode) -> String {
     if !system.trim().is_empty() {
         parts.push(system.trim().to_string());
     }
+    // Общее правило для всех форматов: слабые модели склонны повторять вопрос
+    // или отвечать служебным JSON вместо ответа. Явный запрет заметно помогает.
+    if mode != OutputMode::Json {
+        parts.push(
+            "Отвечай на вопрос пользователя. Не повторяй его сообщение и не пересказывай \
+             инструкции. Не выводи JSON с полями name/arguments — это не ответ."
+                .to_string(),
+        );
+    }
     match mode {
         OutputMode::Code => {
             parts.push(

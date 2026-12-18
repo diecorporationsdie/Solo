@@ -36,6 +36,18 @@ const DEFAULT_TIMEOUT_SECS: u64 = 20;
 const FORBIDDEN_PATH: &str = "доступ за пределы папки приложения запрещён";
 /// Служебные папки, которые `find_files` не обходит.
 const SKIP_DIRS: [&str; 4] = [".git", "target", "node_modules", ".venv"];
+/// Что не показывать в `tree`: служебные и тяжёлые каталоги приложения.
+const TREE_SKIP_DIRS: [&str; 9] = [
+    ".git",
+    "target",
+    "node_modules",
+    ".venv",
+    "llama",
+    "models",
+    "models_voice",
+    "data",
+    "dist",
+];
 
 /// Параметр инструмента.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -331,6 +343,7 @@ impl ToolRegistry {
             "read_file" => self.builtin_read_file(args),
             "list_files" => self.builtin_list_files(args),
             "find_files" => self.builtin_find_files(args),
+            "tree" => self.builtin_tree(args),
             other => Err(format!(
                 "встроенный инструмент `{other}` не поддерживается этой версией"
             )),
@@ -465,6 +478,96 @@ impl ToolRegistry {
             out.push_str(&format!("… (показано {shown} из {total})\n"));
         }
         Ok(out)
+    }
+
+    /// `tree`: структура проекта в виде дерева — база для планирования работ.
+    ///
+    /// Основной агент обязан вызывать этот инструмент до делегирования задач
+    /// субагентам: по дереву видно, какие папки вообще есть и что дробить.
+    fn builtin_tree(&self, args: &Map<String, Value>) -> Result<String, String> {
+        let root = self.resolved_root();
+        let base = match arg_str(args, "path").as_deref() {
+            Some(value) if !value.trim().is_empty() => self.resolve_in_root(value)?,
+            _ => root.clone(),
+        };
+        if !base.is_dir() {
+            return Err(format!(
+                "`{}` — не папка, дерево не построить",
+                display_path(&root, &base)
+            ));
+        }
+        let depth = arg_str(args, "depth")
+            .and_then(|d| d.trim().parse::<usize>().ok())
+            .unwrap_or(3)
+            .clamp(1, 5);
+        let limit = arg_str(args, "limit")
+            .and_then(|d| d.trim().parse::<usize>().ok())
+            .unwrap_or(400)
+            .clamp(20, 1500);
+
+            let mut out = String::new();
+            let mut shown = 0usize;
+            let mut truncated = false;
+        // Итеративный обход: рекурсия на глубоких деревьях рискованна.
+        let mut stack: Vec<(PathBuf, usize, String)> =
+            vec![(base.clone(), 0, String::new())];
+
+        while let Some((dir, level, prefix)) = stack.pop() {
+            if level >= depth {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut items: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            // Папки всегда раньше файлов: дерево проекта полезнее, чем список
+            // файлов в корне, и лимит не должен съедаться на первом уровне.
+            items.sort_by_key(|p| {
+                let is_file = p.is_file();
+                (is_file, p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+            });
+
+            let mut children: Vec<(PathBuf, usize, String)> = Vec::new();
+            for path in items {
+                if shown >= limit {
+                    truncated = true;
+                    break;
+                }
+                let name = match path.file_name() {
+                    Some(name) => name.to_string_lossy().to_string(),
+                    None => continue,
+                };
+                // Служебные и тяжёлые папки не показываем: иначе дерево проекта
+                // тонет в файлах llama/ и models/ и не доходит до исходников.
+                if path.is_dir() && TREE_SKIP_DIRS.contains(&name.as_str()) {
+                    continue;
+                }
+                let is_dir = path.is_dir();
+                out.push_str(&format!(
+                    "{prefix}{}{}\n",
+                    name,
+                    if is_dir { "/" } else { "" }
+                ));
+                shown += 1;
+                if is_dir {
+                    children.push((path, level + 1, format!("{prefix}  ")));
+                }
+            }
+            // stack — LIFO, поэтому кладём в обратном порядке для читаемого вывода.
+            for child in children.into_iter().rev() {
+                stack.push(child);
+            }
+        }
+
+        let mut header = format!(
+            "Дерево {} (глубина {depth}):\n",
+            display_path(&root, &base)
+        );
+        if truncated {
+            header.push_str(&format!("… (показано {shown} записей, лимит {limit})\n"));
+        }
+        header.push_str(&out);
+        Ok(header)
     }
 
     /// `find_files`: обход дерева по маске имени.
@@ -1014,6 +1117,41 @@ fn builtin_specs() -> Vec<ToolSpec> {
             }],
         },
         ToolSpec {
+            name: "tree".to_string(),
+            description: "Показывает структуру папки деревом (папки и файлы, с отступами). \
+                          ОБЯЗАТЕЛЬНО вызывайте этот инструмент перед делегированием задач \
+                          субагентам: по дереву видно, из каких частей состоит проект, и можно \
+                          планировать, что кому поручить."
+                .to_string(),
+            enabled: true,
+            kind: ToolKind::Builtin,
+            command: Vec::new(),
+            cwd: String::new(),
+            timeout_secs: 20,
+            params: vec![
+                ToolParam {
+                    name: "path".to_string(),
+                    description: "Папка проекта относительно корня приложения. По умолчанию — \
+                                  корень."
+                        .to_string(),
+                    required: true,
+                    default: String::new(),
+                },
+                ToolParam {
+                    name: "depth".to_string(),
+                    description: "Глубина обхода, 1–5. По умолчанию 3.".to_string(),
+                    required: false,
+                    default: "3".to_string(),
+                },
+                ToolParam {
+                    name: "limit".to_string(),
+                    description: "Сколько записей показать, по умолчанию 400.".to_string(),
+                    required: false,
+                    default: "400".to_string(),
+                },
+            ],
+        },
+        ToolSpec {
             name: "find_files".to_string(),
             description: "Ищет файлы по маске имени (например `*.rs` или `main`) рекурсивно. \
                           Глубина до 6 уровней, не больше 200 результатов; служебные папки \
@@ -1112,6 +1250,17 @@ pub fn ensure_builtin_specs(dir: &Path) -> std::io::Result<()> {
 /// Создаёт встроенные `.toml`-файлы, если папка пуста, и читает спецификации.
 fn scan_or_create_builtins(dir: &Path) -> Vec<ToolSpec> {
     let specs = read_specs(dir);
+    // Досоздаём недостающие встроенные спецификации: у пользователей,
+    // обновивших Solo, в ./tools/ лежат только старые файлы, и новые
+    // инструменты (например tree) иначе никогда не появятся.
+    let missing: Vec<ToolSpec> = builtin_specs()
+        .into_iter()
+        .filter(|spec| !specs.iter().any(|have| have.name == spec.name))
+        .collect();
+    if !missing.is_empty() {
+        let _ = add_builtin_specs(dir, &missing);
+        return read_specs(dir);
+    }
     if specs.is_empty() && write_builtin_specs(dir).is_err() {
         return specs;
     }
@@ -1119,6 +1268,21 @@ fn scan_or_create_builtins(dir: &Path) -> Vec<ToolSpec> {
         return read_specs(dir);
     }
     specs
+}
+
+/// Дописывает недостающие встроенные спецификации, не трогая существующие.
+fn add_builtin_specs(dir: &Path, specs: &[ToolSpec]) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for spec in specs {
+        let path = dir.join(format!("{}.toml", spec.name));
+        if path.exists() {
+            continue;
+        }
+        if let Ok(body) = toml::to_string_pretty(spec) {
+            std::fs::write(&path, body)?;
+        }
+    }
+    Ok(())
 }
 
 /// Записывает встроенные спецификации на диск (по одному файлу на инструмент).
@@ -1442,7 +1606,7 @@ mod tests {
     #[test]
     fn builtin_specs_are_valid_and_roundtrip_through_toml() {
         let specs = builtin_specs();
-        assert_eq!(specs.len(), 7);
+        // 8 встроенных инструментов: tree добавлен для планирования делегирования.\n        assert_eq!(specs.len(), 8);
         for spec in specs {
             if spec.kind == ToolKind::Command {
                 assert!(!spec.command.is_empty(), "{}: пустая команда", spec.name);
@@ -1727,7 +1891,7 @@ mod tests {
         let registry = registry(specs);
         let tools = registry.to_openai_tools();
         let tools = tools.as_array().expect("массив инструментов");
-        assert_eq!(tools.len(), 6);
+        // tree включён по умолчанию, всего 7 отдаваемых модели.\n        assert_eq!(tools.len(), 7);
         assert!(!registry.is_empty());
 
         let read_file = tools
@@ -1859,7 +2023,7 @@ TOOL: read_file {"path": "src/main.rs"}
     fn load_creates_builtin_toml_files_on_first_run() {
         let dir = temp_dir("load");
         let specs = scan_or_create_builtins(&dir);
-        assert_eq!(specs.len(), 7, "загружены все встроенные инструменты");
+        assert_eq!(specs.len(), 8, "загружены все встроенные инструменты");
         let mut files: Vec<String> = std::fs::read_dir(&dir)
             .expect("папка читается")
             .flatten()
@@ -1867,12 +2031,12 @@ TOOL: read_file {"path": "src/main.rs"}
             .filter(|name| name.ends_with(".toml"))
             .collect();
         files.sort();
-        assert_eq!(files.len(), 7);
+        assert_eq!(files.len(), 8);
         assert!(files.contains(&"read_file.toml".to_string()));
 
         // Второй вызов перечитывает уже готовые файлы, не перезаписывая их.
         let again = scan_or_create_builtins(&dir);
-        assert_eq!(again.len(), 7);
+        assert_eq!(again.len(), 8);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1986,5 +2150,21 @@ TOOL: read_file {"path": "src/main.rs"}
             started.elapsed() < Duration::from_secs(20),
             "таймаут не сработал вовремя"
         );
+    }
+
+    #[tokio::test]
+    async fn tree_tool_shows_project_structure() {
+        // Реестр с корнем проекта (manifest dir), а не target/debug.
+        let reg = builtin_registry();
+        let out = reg
+            .execute(&ToolCall {
+                name: "tree".into(),
+                arguments: serde_json::json!({"path": ".", "depth": 2, "limit": 200}),
+            })
+            .await;
+        assert!(out.ok, "tree должен работать: {}", out.content);
+        assert!(out.content.contains("src"), "видим папку src");
+        assert!(out.content.contains("Cargo.toml"), "видим файл проекта");
+        assert!(out.content.contains("Дерево"), "есть заголовок");
     }
 }

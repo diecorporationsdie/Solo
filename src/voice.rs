@@ -32,9 +32,9 @@ const TTS_DIR: &str = "speach";
 
 /// Сколько символов максимум отдаём в один синтез.
 const TTS_MAX_CHARS: usize = 2000;
-/// Предел записи для `arecord -d`, секунды.
+/// Предел записи для record -d, секунды. Только Linux.
+#[cfg(target_os = "linux")]
 const RECORD_SECS: u32 = 60;
-/// Таймаут распознавания речи.
 const STT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Таймаут синтеза речи.
 const TTS_TIMEOUT: Duration = Duration::from_secs(300);
@@ -47,6 +47,7 @@ const STOP_GRACE: Duration = Duration::from_millis(1500);
 const REC_UNAVAILABLE: &str = "Запись с микрофона недоступна: не найдено ffmpeg/arecord. \
      Установите ffmpeg или используйте текстовый ввод.";
 /// То же для macOS.
+#[allow(dead_code)]
 const REC_UNAVAILABLE_MAC: &str = "Запись с микрофона недоступна: не найдено sox/rec. \
      Установите sox (brew install sox) или используйте текстовый ввод.";
 

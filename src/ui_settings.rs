@@ -42,6 +42,8 @@ impl Default for SettingsState {
 pub enum SettingsTab {
     Model,
     Agents,
+    Context,
+    Voice,
     Data,
     About,
 }
@@ -51,6 +53,8 @@ impl SettingsTab {
         match self {
             Self::Model => "Модель и железо",
             Self::Agents => "Агенты",
+            Self::Context => "Контекст",
+            Self::Voice => "Голос",
             Self::Data => "Данные",
             Self::About => "О программе",
         }
@@ -73,6 +77,8 @@ pub fn show(app: &mut SoloApp, ctx: &egui::Context) {
                 for tab in [
                     SettingsTab::Model,
                     SettingsTab::Agents,
+                    SettingsTab::Context,
+                    SettingsTab::Voice,
                     SettingsTab::Data,
                     SettingsTab::About,
                 ] {
@@ -97,6 +103,8 @@ pub fn show(app: &mut SoloApp, ctx: &egui::Context) {
             match app.settings.tab {
                 SettingsTab::Model => model_tab(app, ui),
                 SettingsTab::Agents => agents_tab(app, ui),
+                SettingsTab::Context => context_tab(app, ui),
+                SettingsTab::Voice => voice_tab(app, ui),
                 SettingsTab::Data => data_tab(app, ui),
                 SettingsTab::About => about_tab(app, ui),
             }
@@ -561,6 +569,86 @@ fn agents_tab(app: &mut SoloApp, ui: &mut egui::Ui) {
 }
 
 fn data_tab(app: &mut SoloApp, ui: &mut egui::Ui) {
+    section(ui, "Структура папок вокруг solo.exe");
+    let checks = app.paths.check_structure();
+    let broken = checks.iter().filter(|c| !c.is_ok()).count();
+
+    egui::Grid::new("fs_grid")
+        .num_columns(3)
+        .spacing([12.0, 4.0])
+        .show(ui, |ui| {
+            for check in &checks {
+                let color = if check.is_ok() {
+                    ACCENT
+                } else if check.exists {
+                    YELLOW
+                } else {
+                    RED
+                };
+                ui.label(
+                    RichText::new(&check.label)
+                        .size(10.5)
+                        .monospace()
+                        .color(TEXT),
+                );
+                ui.label(
+                    RichText::new(check.status())
+                        .size(10.0)
+                        .color(color),
+                );
+                ui.label(
+                    RichText::new(truncate(&check.path.display().to_string(), 52))
+                        .size(9.5)
+                        .color(MUTED),
+                )
+                .on_hover_text(check.path.display().to_string());
+                ui.end_row();
+            }
+        });
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if ui
+            .button(RichText::new("Пересоздать структуру").size(11.0))
+            .on_hover_text("Создать отсутствующие папки и подсказки, не трогая данные")
+            .clicked()
+        {
+            match app.paths.ensure() {
+                Ok(()) => {
+                    app.settings.status_message =
+                        Some(("Структура папок восстановлена".to_string(), true));
+                }
+                Err(err) => {
+                    app.settings.status_message =
+                        Some((format!("Не удалось создать папки: {err}"), false));
+                }
+            }
+        }
+        if broken > 0 {
+            ui.label(
+                RichText::new(format!("{broken} проблем(ы)"))
+                    .size(10.0)
+                    .color(RED),
+            );
+        } else {
+            ui.label(RichText::new("всё на месте").size(10.0).color(ACCENT));
+        }
+        if ui
+            .button(RichText::new("Открыть папку").size(11.0))
+            .on_hover_text("Показать корень приложения в проводнике")
+            .clicked()
+        {
+            open_in_file_manager(&app.paths.root);
+        }
+    });
+    ui.label(
+        RichText::new(format!("Корень: {}", app.paths.root.display()))
+            .size(9.5)
+            .monospace()
+            .color(MUTED),
+    );
+
+    ui.add_space(10.0);
     section(ui, "Очистка и порядок");
 
     let chats_size = storage::dir_size(&app.paths.chats_dir());
@@ -1063,5 +1151,249 @@ fn tools_section(app: &mut SoloApp, ui: &mut egui::Ui) {
 
     if changed {
         app.save_config_now();
+    }
+}
+
+/// Вкладка «Контекст»: слежка за лимитами, порог автосжатия, журнал токенов.
+fn context_tab(app: &mut SoloApp, ui: &mut egui::Ui) {
+    section(ui, "Слежка за контекстом");
+    let mut changed = false;
+
+    if ui
+        .checkbox(
+            &mut app.config.context_watch,
+            RichText::new("Следить за лимитами контекста").size(11.5),
+        )
+        .on_hover_text("Показывать заполнение контекстного окна активной модели")
+        .changed()
+    {
+        changed = true;
+    }
+
+    let stats = app
+        .current_chat()
+        .as_ref()
+        .map(|chat| crate::context::ContextStats::measure(&chat.messages, app.config.ctx_size))
+        .unwrap_or(crate::context::ContextStats {
+            tokens: 0,
+            limit: app.config.ctx_size,
+            percent: 0.0,
+            fill: crate::context::Fill::Ok,
+        });
+    ui.label(
+        RichText::new(format!(
+            "Сейчас: {} / {} ток. ({:.1}%) — {}",
+            stats.tokens,
+            stats.limit,
+            stats.percent,
+            stats.fill.label()
+        ))
+        .size(10.5)
+        .color(match stats.fill {
+            crate::context::Fill::Ok => MUTED,
+            crate::context::Fill::Warm => YELLOW,
+            crate::context::Fill::Danger => RED,
+        }),
+    );
+
+    ui.add_space(8.0);
+    section(ui, "Автосжатие");
+    if ui
+        .checkbox(
+            &mut app.config.context_autocompress,
+            RichText::new("Сжимать старую часть диалога автоматически").size(11.5),
+        )
+        .on_hover_text("Заменяет старые сообщения краткой сводкой, сохраняя последние N")
+        .changed()
+    {
+        changed = true;
+    }
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Порог сжатия").size(11.5));
+        let mut threshold = app.config.compress_threshold;
+        if ui
+            .add(
+                egui::Slider::new(&mut threshold, 30.0..=99.0)
+                    .suffix(" %")
+                    .fixed_decimals(0)
+                    .clamping(egui::SliderClamping::Always),
+            )
+            .changed()
+        {
+            app.config.compress_threshold = threshold;
+            changed = true;
+        }
+    });
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Оставлять последних").size(11.5));
+        let mut keep = app.config.compress_keep_last as i32;
+        if ui
+            .add(egui::DragValue::new(&mut keep).range(2..=50).speed(1))
+            .changed()
+        {
+            app.config.compress_keep_last = keep.max(2) as usize;
+            changed = true;
+        }
+        ui.label(RichText::new("сообщений").size(10.0).color(MUTED));
+    });
+
+    ui.add_space(8.0);
+    section(ui, "Журнал токенов");
+    let usage = crate::subagents::read_usage_log(&app.paths, 12);
+    if usage.is_empty() {
+        ui.label(
+            RichText::new("Пока нет записей — они появятся после вызовов субагентов")
+                .size(10.0)
+                .color(MUTED),
+        );
+    } else {
+        egui::ScrollArea::vertical()
+            .id_salt("token_usage")
+            .max_height(160.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for line in &usage {
+                    ui.label(
+                        RichText::new(line)
+                            .size(9.5)
+                            .monospace()
+                            .color(MUTED),
+                    );
+                }
+            });
+    }
+    ui.label(
+        RichText::new(format!(
+            "Файл: {}",
+            app.paths.logs_dir().join("tokens.log").display()
+        ))
+        .size(9.5)
+        .color(MUTED),
+    );
+
+    if changed {
+        app.save_config_now();
+    }
+}
+
+/// Вкладка «Голос»: включение режима, список найденных ONNX-моделей.
+fn voice_tab(app: &mut SoloApp, ui: &mut egui::Ui) {
+    section(ui, "Голосовой режим");
+    let mut changed = false;
+
+    if ui
+        .checkbox(
+            &mut app.config.voice_enabled,
+            RichText::new("Показывать микрофон в окне чата").size(11.5),
+        )
+        .on_hover_text("Запись с микрофона и распознавание речи в текст")
+        .changed()
+    {
+        changed = true;
+    }
+    if ui
+        .checkbox(
+            &mut app.config.voice_output,
+            RichText::new("Озвучивать ответы агента").size(11.5),
+        )
+        .on_hover_text("Синтез речи через TTS-модель")
+        .changed()
+    {
+        changed = true;
+    }
+
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if ui.button("Обновить список моделей").clicked() {
+            app.voice_models = crate::voice::VoiceModels::scan(&app.paths);
+        }
+    });
+
+    ui.add_space(4.0);
+    let stt_dir = app.paths.root.join("models_voice").join("voice_to_image");
+    let tts_dir = app.paths.root.join("models_voice").join("speach");
+
+    ui.label(
+        RichText::new(format!(
+            "STT (распознавание): {}",
+            if app.voice_models.has_stt() {
+                format!("найдено {}", app.voice_models.stt.len())
+            } else {
+                "нет моделей".to_string()
+            }
+        ))
+        .size(10.5)
+        .color(if app.voice_models.has_stt() { ACCENT } else { MUTED }),
+    );
+    ui.label(
+        RichText::new(format!("  {}", stt_dir.display()))
+            .size(9.5)
+            .monospace()
+            .color(MUTED),
+    );
+
+    ui.label(
+        RichText::new(format!(
+            "TTS (синтез): {}",
+            if app.voice_models.has_tts() {
+                format!("найдено {}", app.voice_models.tts.len())
+            } else {
+                "нет моделей".to_string()
+            }
+        ))
+        .size(10.5)
+        .color(if app.voice_models.has_tts() { ACCENT } else { MUTED }),
+    );
+    ui.label(
+        RichText::new(format!("  {}", tts_dir.display()))
+            .size(9.5)
+            .monospace()
+            .color(MUTED),
+    );
+
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new(
+            "Для работы нужны внешние рантаймы: ffmpeg/arecord (запись), \
+             tools/stt.py или whisper-cli (STT), piper (TTS). Без них Solo покажет \
+             понятную ошибку, а не упадёт.",
+        )
+        .size(9.5)
+        .color(MUTED),
+    );
+
+    if let Some(message) = &app.voice_status.message {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(message)
+                .size(10.0)
+                .color(if app.voice_status.is_error { RED } else { MUTED }),
+        );
+    }
+
+    if changed {
+        app.save_config_now();
+    }
+}
+
+/// Открывает папку в системном файловом менеджере.
+fn open_in_file_manager(path: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer")
+            .arg(path.as_os_str())
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path.as_os_str()).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open")
+            .arg(path.as_os_str())
+            .spawn();
     }
 }

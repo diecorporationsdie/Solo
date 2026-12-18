@@ -5,6 +5,8 @@
 mod client;
 mod cli;
 mod config;
+mod commands;
+mod context;
 mod filedialog;
 mod gguf;
 mod hardware;
@@ -13,11 +15,14 @@ mod llama_runner;
 mod models;
 mod runtime;
 mod storage;
+mod subagents;
 mod tasks;
 mod tools;
 mod ui;
 mod ui_settings;
+mod ui_subagents;
 mod ui_tasks;
+mod voice;
 
 use clap::Parser;
 

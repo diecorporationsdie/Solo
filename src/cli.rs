@@ -93,6 +93,38 @@ pub enum Command {
     Models,
     /// Очистить логи ./data/logs/.
     Clean,
+    /// Одноразовые команды: выполнить сразу, без сохранения истории.
+    Cmd {
+        #[command(subcommand)]
+        action: CommandCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CommandCmd {
+    /// Выполнить команду одноразово (история не сохраняется).
+    Run {
+        /// Имя сохранённой команды или текст промпта.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        text: Vec<String>,
+        /// Аргументы, подставляемые в {{input}}.
+        #[arg(long, value_name = "TEXT")]
+        input: Option<String>,
+    },
+    /// Список сохранённых команд.
+    List,
+    /// Сохранить команду: имя + шаблон промпта.
+    Add {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        prompt: String,
+    },
+    /// Удалить сохранённую команду.
+    Rm {
+        /// Имя или id.
+        name: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -249,6 +281,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             println!("Очищено файлов логов: {removed}");
             Ok(0)
         }
+        Some(Command::Cmd { action }) => command_mode(&paths, &config, action).await,
         Some(Command::Task { action }) => task_command(&paths, &config, action).await,
         Some(Command::Daemon) => daemon(&paths, config).await,
     }
@@ -315,6 +348,18 @@ fn config_models_dir() -> std::path::PathBuf {
 }
 
 fn print_models(paths: &Paths, config: &AppConfig) {
+    // Структура папок: сразу видно, что на месте, а чего не хватает.
+    println!("Корень: {}", paths.root.display());
+    for check in paths.check_structure() {
+        println!(
+            "  {:<16} {:<18} {}",
+            check.label,
+            check.status(),
+            check.path.display()
+        );
+    }
+    println!();
+
     // Показываем оба бэкенда: какой настроен и какие вообще доступны.
     for backend in crate::config::Backend::all() {
         let marker = if config.backend == backend { " ← активный" } else { "" };
@@ -401,6 +446,70 @@ fn collect_prompt(raw: String) -> String {
         (true, false) => stdin_text,
         (false, false) => format!("{raw}\n\n---\n{stdin_text}"),
         (true, true) => String::new(),
+    }
+}
+
+/// Одноразовые команды из консоли: `solo cmd run|list|add|rm`.
+///
+/// История не сохраняется в чаты — это принципиальное отличие от `solo run`.
+async fn command_mode(paths: &Paths, config: &AppConfig, action: CommandCmd) -> Result<i32> {
+    let mut store = crate::commands::CommandStore::load(paths);
+    match action {
+        CommandCmd::List => {
+            if store.commands.is_empty() {
+                println!("Сохранённых команд нет.");
+                println!("Создайте: solo cmd add --name \"Сводка\" --prompt \"Сделай сводку за {{date}}\"");
+                return Ok(0);
+            }
+            println!("{:<24} {:<40} ID", "ИМЯ", "ПРОМПТ");
+            for cmd in &store.commands {
+                println!(
+                    "{:<24} {:<40} {}",
+                    truncate(&cmd.name, 23),
+                    truncate(&cmd.prompt.replace('\n', " "), 39),
+                    cmd.id
+                );
+            }
+            Ok(0)
+        }
+        CommandCmd::Add { name, prompt } => {
+            let cmd = crate::commands::Command::new(name.clone(), prompt);
+            store.upsert(cmd.clone());
+            store.save()?;
+            println!("Команда «{name}» сохранена (id {}).", cmd.id);
+            println!("Запуск: solo cmd run \"{name}\"");
+            Ok(0)
+        }
+        CommandCmd::Rm { name } => {
+            let Some(cmd) = store.get(&name).cloned() else {
+                return Err(anyhow!("Команда «{name}» не найдена"));
+            };
+            store.remove(&cmd.id);
+            store.save()?;
+            println!("Команда «{}» удалена", cmd.name);
+            Ok(0)
+        }
+        CommandCmd::Run { text, input } => {
+            let joined = text.join(" ");
+            // Первый аргумент может быть именем сохранённой команды.
+            let (prompt_template, agent) = match store.get(&joined) {
+                Some(cmd) => (cmd.prompt.clone(), cmd.agent.clone()),
+                None => (joined.clone(), String::new()),
+            };
+            if prompt_template.trim().is_empty() {
+                return Err(anyhow!(
+                    "Пустая команда. Пример: solo cmd run \"Объясни код\" или solo cmd run \"Сводка\""
+                ));
+            }
+            let user_input = input.unwrap_or_default();
+            let prompt = crate::commands::render(&prompt_template, &user_input);
+            eprintln!("Solo: одноразовая команда (история не сохраняется)");
+            let mut flags = GlobalFlags::default();
+            if !agent.trim().is_empty() {
+                flags.agent = Some(agent);
+            }
+            single_shot(paths, config, &flags, prompt).await
+        }
     }
 }
 
