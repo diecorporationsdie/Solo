@@ -112,7 +112,11 @@ pub fn show(app: &mut SoloApp, ctx: &egui::Context) {
             if let Some((message, ok)) = app.settings.status_message.clone() {
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new(message)
+                    RichText::new(crate::wraptext::wrap(
+                        &message,
+                        72,
+                        crate::wraptext::MIN_FRAGMENT,
+                    ))
                         .size(11.5)
                         .color(if ok { ACCENT } else { RED }),
                 );
@@ -1088,8 +1092,37 @@ fn tools_section(app: &mut SoloApp, ui: &mut egui::Ui) {
             &mut app.config.tools_enabled,
             RichText::new("Разрешить модели вызывать инструменты").size(11.5),
         )
-        .on_hover_text("Поиск по файлам, чтение, git — только чтение, без записи на диск")
+        .on_hover_text(
+            "Поиск и чтение работают в обоих корнях; файловые инструменты \
+             (create_file, edit_file, delete_file, mkdir, list_dir) пишут только в workspace",
+        )
         .changed();
+
+    // Файловые операции: видно, куда именно они пишут.
+    let has_ws = app.current_roots().has_workspace();
+    ui.label(
+        RichText::new(if has_ws {
+            format!(
+                "Файловые инструменты: {}",
+                app.current_roots()
+                    .workspace
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default()
+            )
+        } else {
+            "Файловые инструменты недоступны: workspace не задан".to_string()
+        })
+        .size(10.0)
+        .color(if has_ws { ACCENT } else { YELLOW }),
+    );
+    ui.label(
+        RichText::new(format!(
+            "Журнал операций: {}",
+            app.paths.logs_dir().join("files.log").display()
+        ))
+        .size(9.5)
+        .color(MUTED),
+    );
 
     ui.horizontal(|ui| {
         if ui.button("Обновить список").clicked() {
@@ -1158,6 +1191,61 @@ fn tools_section(app: &mut SoloApp, ui: &mut egui::Ui) {
 fn context_tab(app: &mut SoloApp, ui: &mut egui::Ui) {
     section(ui, "Слежка за контекстом");
     let mut changed = false;
+
+    section(ui, "Пайплайн агента (A–F)");
+    if ui
+        .checkbox(
+            &mut app.config.pipeline_enabled,
+            RichText::new("Обязательный цикл: декомпозиция → инструменты → план → исполнение")
+                .size(11.5),
+        )
+        .on_hover_text(
+            "Агент не действует, пока не пройдёт этапы A–D. Если инструментов не хватает, \
+             работа останавливается на этапе C и он сообщает, чего именно не хватает",
+        )
+        .changed()
+    {
+        changed = true;
+    }
+    if ui
+        .checkbox(
+            &mut app.config.show_plan_before_run,
+            RichText::new("Показывать план перед исполнением").size(11.5),
+        )
+        .on_hover_text("План этапов появляется над чатом и ждёт подтверждения кнопкой")
+        .changed()
+    {
+        changed = true;
+    }
+    if let Some(state) = app.current_task().cloned() {
+        ui.label(
+            RichText::new(format!(
+                "Текущая задача: {} · этапов {}/{} · {}",
+                crate::taskstate::one_line(&state.task, 60),
+                state.progress().0,
+                state.progress().1,
+                state.status.label()
+            ))
+            .size(10.5)
+            .color(MUTED),
+        )
+        .on_hover_text(state.summary());
+    } else {
+        ui.label(
+            RichText::new("Состояния задачи для этого чата пока нет")
+                .size(10.5)
+                .color(MUTED),
+        );
+    }
+    ui.label(
+        RichText::new(format!(
+            "Состояние хранится в {} и переживает автосжатие контекста.",
+            app.paths.data_dir().join("task_states.json").display()
+        ))
+        .size(9.5)
+        .color(MUTED),
+    );
+    ui.add_space(8.0);
 
     if ui
         .checkbox(

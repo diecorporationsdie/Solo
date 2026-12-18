@@ -136,6 +136,10 @@ pub struct ToolRegistry {
     pub dir: PathBuf,
     /// Два корня: homespace приложения и workspace проекта.
     pub roots: crate::workspace::Roots,
+    /// Файл журнала файловых операций (`data/logs/files.log`).
+    pub files_log: PathBuf,
+    /// Кто выполняет файловые операции: основной агент или субагент.
+    pub actor: crate::filetools::Actor,
 }
 
 impl ToolRegistry {
@@ -147,6 +151,8 @@ impl ToolRegistry {
             specs,
             dir,
             roots: crate::workspace::Roots::homespace_only(paths.root.clone()),
+            files_log: paths.logs_dir().join("files.log"),
+            actor: crate::filetools::Actor::default(),
         }
     }
 
@@ -161,6 +167,20 @@ impl ToolRegistry {
     /// Меняет workspace на время запроса. `None` — только homespace.
     pub fn set_workspace(&mut self, workspace: Option<PathBuf>) {
         self.roots = crate::workspace::Roots::new(self.roots.homespace.clone(), workspace);
+    }
+
+    /// Кто именно вызывает инструменты: пишется в журнал файловых операций.
+    pub fn set_actor(&mut self, actor: crate::filetools::Actor) {
+        self.actor = actor;
+    }
+
+    /// Файловые инструменты с текущими корнями и журналом.
+    fn file_tools(&self) -> crate::filetools::FileTools {
+        crate::filetools::FileTools::new(
+            self.roots.clone(),
+            self.files_log.clone(),
+            self.actor.clone(),
+        )
     }
 
     /// Есть ли заданный workspace проекта.
@@ -364,6 +384,11 @@ impl ToolRegistry {
             "list_files" => self.builtin_list_files(args),
             "find_files" => self.builtin_find_files(args),
             "tree" => self.builtin_tree(args),
+            "create_file" => self.builtin_create_file(args),
+            "edit_file" => self.builtin_edit_file(args),
+            "delete_file" => self.builtin_delete_file(args),
+            "mkdir" => self.builtin_mkdir(args),
+            "list_dir" => self.builtin_list_dir(args),
             other => Err(format!(
                 "встроенный инструмент `{other}` не поддерживается этой версией"
             )),
@@ -376,6 +401,58 @@ impl ToolRegistry {
             },
             Err(err) => failure(&spec.name, err),
         }
+    }
+
+    /// `create_file`: создание файла строго внутри workspace.
+    fn builtin_create_file(&self, args: &Map<String, Value>) -> Result<String, String> {
+        let path = arg_str(args, "path")
+            .ok_or_else(|| "не указан обязательный параметр `path`".to_string())?;
+        // Содержимое берём как есть: `trim` съел бы отступы и финальный перевод строки.
+        let content = arg_raw(args, "content").unwrap_or_default();
+        let overwrite = arg_bool(args, "overwrite").unwrap_or(false);
+        self.file_tools().create_file(&path, &content, overwrite)
+    }
+
+    /// `edit_file`: замена блока, патч или полная перезапись.
+    fn builtin_edit_file(&self, args: &Map<String, Value>) -> Result<String, String> {
+        let path = arg_str(args, "path")
+            .ok_or_else(|| "не указан обязательный параметр `path`".to_string())?;
+        let raw_strategy = arg_str(args, "strategy").unwrap_or_else(|| "replace".to_string());
+        let strategy = crate::filetools::EditStrategy::parse(&raw_strategy).ok_or_else(|| {
+            format!(
+                "неизвестная стратегия `{raw_strategy}`: используйте replace, patch или rewrite"
+            )
+        })?;
+        let content = arg_raw(args, "content").unwrap_or_default();
+        let old_text = arg_raw(args, "old_text").unwrap_or_default();
+        let new_text = arg_raw(args, "new_text").unwrap_or_default();
+        let patch = arg_raw(args, "patch").unwrap_or_default();
+        let count = arg_str(args, "count")
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(1);
+        self.file_tools().edit_file(
+            &path, strategy, &content, &old_text, &new_text, &patch, count,
+        )
+    }
+
+    /// `delete_file`: удаление файла или пустой папки внутри workspace.
+    fn builtin_delete_file(&self, args: &Map<String, Value>) -> Result<String, String> {
+        let path = arg_str(args, "path")
+            .ok_or_else(|| "не указан обязательный параметр `path`".to_string())?;
+        self.file_tools().delete_file(&path)
+    }
+
+    /// `mkdir`: создание папки (включая вложенные) внутри workspace.
+    fn builtin_mkdir(&self, args: &Map<String, Value>) -> Result<String, String> {
+        let path = arg_str(args, "path")
+            .ok_or_else(|| "не указан обязательный параметр `path`".to_string())?;
+        self.file_tools().mkdir(&path)
+    }
+
+    /// `list_dir`: содержимое папки workspace.
+    fn builtin_list_dir(&self, args: &Map<String, Value>) -> Result<String, String> {
+        let path = arg_str(args, "path").unwrap_or_else(|| ".".to_string());
+        self.file_tools().list_dir(&path)
     }
 
     /// `read_file`: чтение текстового файла с лимитом размера.
@@ -878,6 +955,32 @@ fn json_scalar(value: &Value) -> Option<String> {
     }
 }
 
+/// Булево значение аргумента: принимаем `true/false`, `1/0`, `да/нет`.
+fn arg_bool(args: &Map<String, Value>, key: &str) -> Option<bool> {
+    let value = args.get(key)?;
+    match value {
+        Value::Bool(flag) => Some(*flag),
+        Value::Number(number) => number.as_i64().map(|number| number != 0),
+        Value::String(text) => match text.trim().to_lowercase().as_str() {
+            "true" | "1" | "yes" | "да" | "on" => Some(true),
+            "false" | "0" | "no" | "нет" | "off" | "" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// «Сырое» строковое значение аргумента — без обрезки пробелов.
+///
+/// Нужно для содержимого файлов: `trim` съел бы значимые переводы строк.
+fn arg_raw(args: &Map<String, Value>, key: &str) -> Option<String> {
+    match args.get(key)? {
+        Value::String(text) if !text.is_empty() => Some(text.clone()),
+        Value::Null => None,
+        _ => arg_str(args, key),
+    }
+}
+
 /// Значение параметра: аргумент модели, иначе значение по умолчанию из спецификации.
 fn param_value(spec: &ToolSpec, args: &Map<String, Value>, name: &str) -> Option<String> {
     if let Some(value) = arg_str(args, name) {
@@ -1261,6 +1364,154 @@ fn builtin_specs() -> Vec<ToolSpec> {
             timeout_secs: 20,
             params: Vec::new(),
         },
+        ToolSpec {
+            name: "create_file".to_string(),
+            description: "Создаёт файл в workspace проекта. Работает только при заданном \
+                          workspace: без него возвращает ошибку. Выход за пределы workspace \
+                          запрещён. Существующий файл не перезаписывается без overwrite=true."
+                .to_string(),
+            enabled: true,
+            kind: ToolKind::Builtin,
+            command: Vec::new(),
+            cwd: String::new(),
+            timeout_secs: 20,
+            params: vec![
+                ToolParam {
+                    name: "path".to_string(),
+                    description: "Путь к файлу относительно workspace, например `src/new.rs`."
+                        .to_string(),
+                    required: true,
+                    default: String::new(),
+                },
+                ToolParam {
+                    name: "content".to_string(),
+                    description: "Содержимое файла целиком.".to_string(),
+                    // Пустой файл — законный случай, поэтому не обязателен.
+                    required: false,
+                    default: String::new(),
+                },
+                ToolParam {
+                    name: "overwrite".to_string(),
+                    description: "true — перезаписать существующий файл. По умолчанию false."
+                        .to_string(),
+                    required: false,
+                    default: "false".to_string(),
+                },
+            ],
+        },
+        ToolSpec {
+            name: "edit_file".to_string(),
+            description: "Редактирует файл в workspace. Стратегия задаётся параметром strategy: \
+                          `replace` (заменить блок old_text на new_text), `patch` (упрощённый \
+                          diff в параметре patch) или `rewrite` (полная перезапись содержимым \
+                          content). Работает только при заданном workspace."
+                .to_string(),
+            enabled: true,
+            kind: ToolKind::Builtin,
+            command: Vec::new(),
+            cwd: String::new(),
+            timeout_secs: 20,
+            params: vec![
+                ToolParam {
+                    name: "path".to_string(),
+                    description: "Путь к существующему файлу относительно workspace."
+                        .to_string(),
+                    required: true,
+                    default: String::new(),
+                },
+                ToolParam {
+                    name: "strategy".to_string(),
+                    description: "replace, patch или rewrite.".to_string(),
+                    required: false,
+                    default: "replace".to_string(),
+                },
+                ToolParam {
+                    name: "content".to_string(),
+                    description: "Новое содержимое целиком (для rewrite).".to_string(),
+                    required: false,
+                    default: String::new(),
+                },
+                ToolParam {
+                    name: "old_text".to_string(),
+                    description: "Что заменить (для replace): точный фрагмент файла."
+                        .to_string(),
+                    required: false,
+                    default: String::new(),
+                },
+                ToolParam {
+                    name: "new_text".to_string(),
+                    description: "На что заменить (для replace).".to_string(),
+                    required: false,
+                    default: String::new(),
+                },
+                ToolParam {
+                    name: "patch".to_string(),
+                    description: "Патч для стратегии patch: строки `-` удалить, `+` добавить, \
+                                  остальные — контекст."
+                        .to_string(),
+                    required: false,
+                    default: String::new(),
+                },
+                ToolParam {
+                    name: "count".to_string(),
+                    description: "Сколько вхождений заменить (по умолчанию 1).".to_string(),
+                    required: false,
+                    default: "1".to_string(),
+                },
+            ],
+        },
+        ToolSpec {
+            name: "delete_file".to_string(),
+            description: "Удаляет файл или пустую папку внутри workspace. Выход за пределы \
+                          workspace запрещён; без workspace инструмент возвращает ошибку."
+                .to_string(),
+            enabled: true,
+            kind: ToolKind::Builtin,
+            command: Vec::new(),
+            cwd: String::new(),
+            timeout_secs: 20,
+            params: vec![ToolParam {
+                name: "path".to_string(),
+                description: "Путь к файлу или пустой папке относительно workspace.".to_string(),
+                required: true,
+                default: String::new(),
+            }],
+        },
+        ToolSpec {
+            name: "mkdir".to_string(),
+            description: "Создаёт папку (включая вложенные) внутри workspace. Только при \
+                          заданном workspace."
+                .to_string(),
+            enabled: true,
+            kind: ToolKind::Builtin,
+            command: Vec::new(),
+            cwd: String::new(),
+            timeout_secs: 20,
+            params: vec![ToolParam {
+                name: "path".to_string(),
+                description: "Путь папки относительно workspace.".to_string(),
+                required: true,
+                default: String::new(),
+            }],
+        },
+        ToolSpec {
+            name: "list_dir".to_string(),
+            description: "Показывает файлы и папки workspace (один уровень). В отличие от \
+                          list_files работает только через файловые инструменты workspace."
+                .to_string(),
+            enabled: true,
+            kind: ToolKind::Builtin,
+            command: Vec::new(),
+            cwd: String::new(),
+            timeout_secs: 20,
+            params: vec![ToolParam {
+                name: "path".to_string(),
+                description: "Папка относительно workspace. По умолчанию — корень workspace."
+                    .to_string(),
+                required: false,
+                default: String::new(),
+            }],
+        },
     ]
 }
 
@@ -1595,6 +1846,10 @@ mod tests {
             specs,
             dir: PathBuf::new(),
             roots: crate::workspace::Roots::homespace_only(manifest_dir()),
+            files_log: manifest_dir()
+                .join("target")
+                .join("solo-test-files.log"),
+            actor: crate::filetools::Actor::main("test-chat", "test-session"),
         }
     }
 
@@ -1631,7 +1886,8 @@ mod tests {
     #[test]
     fn builtin_specs_are_valid_and_roundtrip_through_toml() {
         let specs = builtin_specs();
-        // 8 встроенных инструментов: tree добавлен для планирования делегирования.\n        assert_eq!(specs.len(), 8);
+        // 13 встроенных инструментов: 8 исходных + 5 файловых для workspace.
+        assert_eq!(specs.len(), 13);
         for spec in specs {
             if spec.kind == ToolKind::Command {
                 assert!(!spec.command.is_empty(), "{}: пустая команда", spec.name);
@@ -1916,7 +2172,8 @@ mod tests {
         let registry = registry(specs);
         let tools = registry.to_openai_tools();
         let tools = tools.as_array().expect("массив инструментов");
-        // tree включён по умолчанию, всего 7 отдаваемых модели.\n        assert_eq!(tools.len(), 7);
+        // tree включён по умолчанию, всего 12 отдаваемых модели (13 минус git_status).
+        assert_eq!(tools.len(), 12);
         assert!(!registry.is_empty());
 
         let read_file = tools
@@ -2048,7 +2305,7 @@ TOOL: read_file {"path": "src/main.rs"}
     fn load_creates_builtin_toml_files_on_first_run() {
         let dir = temp_dir("load");
         let specs = scan_or_create_builtins(&dir);
-        assert_eq!(specs.len(), 8, "загружены все встроенные инструменты");
+        assert_eq!(specs.len(), 13, "загружены все встроенные инструменты");
         let mut files: Vec<String> = std::fs::read_dir(&dir)
             .expect("папка читается")
             .flatten()
@@ -2056,12 +2313,12 @@ TOOL: read_file {"path": "src/main.rs"}
             .filter(|name| name.ends_with(".toml"))
             .collect();
         files.sort();
-        assert_eq!(files.len(), 8);
+        assert_eq!(files.len(), 13);
         assert!(files.contains(&"read_file.toml".to_string()));
 
         // Второй вызов перечитывает уже готовые файлы, не перезаписывая их.
         let again = scan_or_create_builtins(&dir);
-        assert_eq!(again.len(), 8);
+        assert_eq!(again.len(), 13);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2309,6 +2566,158 @@ TOOL: read_file {"path": "src/main.rs"}
             outside.content.contains("workspace"),
             "{}",
             outside.content
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// Файловые инструменты через реестр: успех, стратегии, границы, журнал.
+    #[tokio::test]
+    async fn file_tools_write_only_inside_workspace() {
+        let home = temp_dir("ft-home");
+        let work = temp_dir("ft-work");
+        let mut registry = registry_with_workspace(work.clone());
+        registry.roots.homespace = home.clone();
+        registry.files_log = home.join("files.log");
+
+        // create_file: успешное создание.
+        let created = registry
+            .execute(&ToolCall {
+                name: "create_file".to_string(),
+                arguments: json!({"path": "src/hello.rs", "content": "fn main() {}\n"}),
+            })
+            .await;
+        assert!(created.ok, "{}", created.content);
+        assert_eq!(
+            std::fs::read_to_string(work.join("src").join("hello.rs")).expect("файл"),
+            "fn main() {}\n"
+        );
+
+        // Повтор без overwrite — отказ, с overwrite — успех.
+        let again = registry
+            .execute(&ToolCall {
+                name: "create_file".to_string(),
+                arguments: json!({"path": "src/hello.rs", "content": "x"}),
+            })
+            .await;
+        assert!(!again.ok);
+        assert!(again.content.contains("уже существует"), "{}", again.content);
+        let over = registry
+            .execute(&ToolCall {
+                name: "create_file".to_string(),
+                arguments: json!({"path": "src/hello.rs", "content": "y", "overwrite": true}),
+            })
+            .await;
+        assert!(over.ok, "{}", over.content);
+
+        // edit_file: замена блока.
+        let edited = registry
+            .execute(&ToolCall {
+                name: "edit_file".to_string(),
+                arguments: json!({
+                    "path": "src/hello.rs",
+                    "strategy": "replace",
+                    "old_text": "y",
+                    "new_text": "fn ready() {}\n"
+                }),
+            })
+            .await;
+        assert!(edited.ok, "{}", edited.content);
+
+        // list_dir и mkdir.
+        let made = registry
+            .execute(&ToolCall {
+                name: "mkdir".to_string(),
+                arguments: json!({"path": "docs"}),
+            })
+            .await;
+        assert!(made.ok, "{}", made.content);
+        let listing = registry
+            .execute(&ToolCall {
+                name: "list_dir".to_string(),
+                arguments: json!({"path": "."}),
+            })
+            .await;
+        assert!(listing.ok, "{}", listing.content);
+        assert!(listing.content.contains("docs/"), "{}", listing.content);
+
+        // Выход за workspace: отказ с понятным текстом.
+        let escaped = registry
+            .execute(&ToolCall {
+                name: "create_file".to_string(),
+                arguments: json!({"path": "../outside.txt", "content": "x"}),
+            })
+            .await;
+        assert!(!escaped.ok);
+        assert!(escaped.content.contains("workspace"), "{}", escaped.content);
+
+        // Все операции попали в журнал.
+        let log = std::fs::read_to_string(home.join("files.log")).expect("журнал");
+        assert!(log.contains("create_file"), "{log}");
+        assert!(log.contains("edit_file:replace"), "{log}");
+        assert!(log.contains("mkdir"), "{log}");
+        assert!(log.contains("list_dir"), "{log}");
+        assert!(log.contains("отказ"), "{log}");
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// Без workspace файловые инструменты возвращают единый отказ.
+    #[tokio::test]
+    async fn file_tools_require_workspace() {
+        let home = temp_dir("ft-nows");
+        let mut registry = registry(builtin_specs());
+        registry.roots = crate::workspace::Roots::homespace_only(home.clone());
+        registry.files_log = home.join("files.log");
+
+        for (name, arguments) in [
+            ("create_file", json!({"path": "a.txt", "content": "x"})),
+            ("mkdir", json!({"path": "dir"})),
+            ("list_dir", json!({"path": "."})),
+            ("delete_file", json!({"path": "a.txt"})),
+            (
+                "edit_file",
+                json!({"path": "a.txt", "strategy": "rewrite", "content": "x"}),
+            ),
+        ] {
+            let output = registry
+                .execute(&ToolCall {
+                    name: name.to_string(),
+                    arguments,
+                })
+                .await;
+            assert!(!output.ok, "{name}: {}", output.content);
+            assert_eq!(
+                output.content, crate::workspace::NO_WORKSPACE,
+                "{name}: неожиданный текст"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn edit_file_rejects_unknown_strategy() {
+        let home = temp_dir("ft-strategy");
+        let work = temp_dir("ft-strategy-work");
+        std::fs::write(work.join("a.txt"), "текст").expect("файл");
+        let mut registry = registry_with_workspace(work.clone());
+        registry.roots.homespace = home.clone();
+        registry.files_log = home.join("files.log");
+
+        let output = registry
+            .execute(&ToolCall {
+                name: "edit_file".to_string(),
+                arguments: json!({"path": "a.txt", "strategy": "магия"}),
+            })
+            .await;
+        assert!(!output.ok);
+        assert!(
+            output.content.contains("неизвестная стратегия"),
+            "{}",
+            output.content
         );
 
         let _ = std::fs::remove_dir_all(&home);

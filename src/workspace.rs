@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 pub const FORBIDDEN_WORKSPACE: &str =
     "доступ за пределы workspace запрещён: путь выходит за рабочую папку проекта";
 
+/// Текстовое сообщение для файловых операций без заданного workspace.
+pub const NO_WORKSPACE: &str = "workspace не задан, файловые операции недоступны";
+
 /// Текстовое сообщение об отказе выйти за пределы homespace.
 pub const FORBIDDEN_HOMESPACE: &str =
     "доступ за пределы папки приложения запрещён";
@@ -105,6 +108,62 @@ impl Roots {
         }
     }
 
+    /// Резолв пути для **создания или удаления** файла: путь может ещё не
+    /// существовать, но после резолва обязан остаться внутри workspace.
+    ///
+    /// Стратегия: отделяем существующую часть пути от ещё не созданной,
+    /// канонизируем существующую (это разворачивает симлинки и ловит выход
+    /// наружу), проверяем границу и только потом дописываем хвост.
+    pub fn resolve_for_write(&self, raw: &str) -> Result<PathBuf, String> {
+        let workspace = self.workspace.clone().ok_or_else(|| NO_WORKSPACE.to_string())?;
+        let root = canonical_or_self(&workspace);
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("пустой путь".to_string());
+        }
+        if contains_parent_escape(trimmed) {
+            return Err(FORBIDDEN_WORKSPACE.to_string());
+        }
+
+        let candidate = if Path::new(trimmed).is_absolute() {
+            PathBuf::from(trimmed)
+        } else {
+            root.join(trimmed)
+        };
+
+        // Отделяем существующую часть от хвоста, который ещё не создан.
+        let mut cursor = candidate.clone();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        while !cursor.exists() {
+            let Some(parent) = cursor.parent().map(|path| path.to_path_buf()) else {
+                return Err(FORBIDDEN_WORKSPACE.to_string());
+            };
+            let Some(name) = cursor.file_name().map(|name| name.to_os_string()) else {
+                return Err(FORBIDDEN_WORKSPACE.to_string());
+            };
+            tail.push(name);
+            cursor = parent;
+            // Защита от невероятной глубины: путь собирают руками.
+            if tail.len() > 512 {
+                return Err(format!("путь `{raw}` слишком глубокий"));
+            }
+        }
+
+        let existing = std::fs::canonicalize(&cursor)
+            .map_err(|err| format!("путь `{raw}` недоступен: {err}"))?;
+        if !is_within(&root, &existing) {
+            return Err(FORBIDDEN_WORKSPACE.to_string());
+        }
+        let mut resolved = existing;
+        for name in tail.iter().rev() {
+            resolved.push(name);
+        }
+        if !is_within(&root, &resolved) {
+            return Err(FORBIDDEN_WORKSPACE.to_string());
+        }
+        Ok(resolved)
+    }
+
     /// Резолв строго внутри homespace — для тулзов и моделей самого Solo.
     #[allow(dead_code)]
     pub fn resolve_homespace(&self, raw: &str) -> Result<PathBuf, String> {
@@ -194,6 +253,11 @@ pub fn validate_workspace(raw: &str) -> Result<PathBuf, String> {
 /// Есть ли в пути попытка выйти на уровень выше.
 fn contains_parent_escape(raw: &str) -> bool {
     raw.split(['/', '\\']).any(|part| part == "..")
+}
+
+/// То же для файловых инструментов: проверка `..` до обращения к диску.
+pub fn contains_parent_escape_pub(raw: &str) -> bool {
+    contains_parent_escape(raw)
 }
 
 /// Пустой путь или «.» — считаем незаданным workspace.
@@ -415,5 +479,89 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn resolve_for_write_allows_new_file_inside_workspace() {
+        let home = temp_dir("homew1");
+        let work = temp_dir("workw1");
+        std::fs::create_dir_all(work.join("src")).expect("src");
+
+        let roots = Roots::new(&home, Some(work.clone()));
+        let target = roots
+            .resolve_for_write("src/new_file.rs")
+            .expect("новый файл внутри workspace");
+        assert!(is_within(&canonical_or_self(&work), &target));
+        assert_eq!(
+            target,
+            canonical_or_self(&work).join("src").join("new_file.rs")
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn resolve_for_write_rejects_escapes() {
+        let home = temp_dir("homew2");
+        let work = temp_dir("workw2");
+        std::fs::write(home.join("secret.txt"), b"x").expect("секрет");
+
+        let roots = Roots::new(&home, Some(work.clone()));
+        let err = roots
+            .resolve_for_write("../secret.txt")
+            .expect_err("выход вверх запрещён");
+        assert!(err.contains("workspace"), "{err}");
+
+        let outside = canonical_or_self(&home.join("secret.txt"));
+        let err = roots
+            .resolve_for_write(&outside.to_string_lossy())
+            .expect_err("абсолютный путь наружу запрещён");
+        assert!(err.contains("workspace"), "{err}");
+
+        // Несуществующий путь с `..` тоже отсекается.
+        assert!(roots.resolve_for_write("src/../../outside.txt").is_err());
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn resolve_for_write_requires_workspace() {
+        let home = temp_dir("homew3");
+        let roots = Roots::homespace_only(&home);
+        let err = roots
+            .resolve_for_write("file.txt")
+            .expect_err("без workspace писать нельзя");
+        assert_eq!(err, NO_WORKSPACE);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn resolve_for_write_rejects_symlink_escape_when_supported() {
+        let home = temp_dir("homew4");
+        let work = temp_dir("workw4");
+        let outside = temp_dir("outsidew4");
+        std::fs::write(outside.join("secret.txt"), b"x").expect("секрет");
+
+        // Симлинк наружу: создаём только если платформа позволяет.
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, work.join("link")).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&outside, work.join("link")).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+
+        if linked {
+            let roots = Roots::new(&home, Some(work.clone()));
+            let err = roots
+                .resolve_for_write("link/secret.txt")
+                .expect_err("симлинк наружу запрещён");
+            assert!(err.contains("workspace"), "{err}");
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&work);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

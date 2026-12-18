@@ -76,11 +76,13 @@ impl ActionEvent {
     /// Иконка по типу события.
     pub fn icon(&self) -> Icon {
         match self.kind {
-            "tool" => Icon::Terminal,
-            "delegate" => Icon::Cubes,
+            "tool" => Icon::Wrench,
+            "delegate" => Icon::Agent,
             "answer" => Icon::Chat,
-            "context" => Icon::Hourglass,
-            "voice" => Icon::Wave,
+            "context" => Icon::List,
+            "voice" => Icon::Speaker,
+            "pipeline" => Icon::Pipeline,
+            "escalation" => Icon::Agent,
             "error" => Icon::Warn,
             _ => Icon::Dot,
         }
@@ -102,6 +104,8 @@ impl ActionEvent {
             "answer" => "ОТВЕТ",
             "context" => "КОНТЕКСТ",
             "voice" => "ГОЛОС",
+            "pipeline" => "ЭТАП",
+            "escalation" => "ЭСКАЛАЦИЯ",
             "error" => "ОШИБКА",
             _ => "СОБЫТИЕ",
         }
@@ -325,6 +329,20 @@ pub struct SoloApp {
     command_dir_rx: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
     /// Модалка «Агенты сессии»: главный агент, модель, подчинённые.
     pub session_agents: crate::ui_session_agents::SessionAgentsState,
+    /// Состояния задач агента (пайплайн A–F), привязанные к чатам.
+    pub task_states: crate::taskstate::TaskStateStore,
+    /// Идёт планирование A–D: (приёмник, исходный текст задачи, id чата).
+    planning_rx: Option<(
+        tokio::sync::mpsc::UnboundedReceiver<crate::pipeline::PlanningOutcome>,
+        String,
+        String,
+    )>,
+    /// Сообщение, к которому относится пайплайн: плейсхолдер ответа.
+    planning_target: Option<usize>,
+    /// Раскрыта ли панель плана этапов.
+    pub plan_panel_open: bool,
+    /// Чат-источник переноса контекста: (chat_id, session_id).
+    summary_source: Option<(String, String)>,
 }
 
 impl SoloApp {
@@ -432,6 +450,11 @@ pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
             command_dir_pending: false,
             command_dir_rx: None,
             session_agents: crate::ui_session_agents::SessionAgentsState::default(),
+            task_states: crate::taskstate::TaskStateStore::load(&paths),
+            planning_rx: None,
+            planning_target: None,
+            plan_panel_open: true,
+            summary_source: None,
         };
 
         // Сессии: миграция старых чатов в дефолтную сессию и выбор активной.
@@ -765,11 +788,18 @@ pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
     }
 
     fn can_send(&self) -> bool {
-        self.stream.is_none() && !self.input.trim().is_empty()
+        // Пока идёт планирование A–D, новая задача не начинается: состояния
+        // задач перепутались бы, а пайплайн обязан идти последовательно.
+        self.stream.is_none()
+            && self.planning_rx.is_none()
+            && !self.input.trim().is_empty()
     }
 
     fn send_message(&mut self, ctx: &egui::Context) {
         if !self.can_send() {
+            if self.planning_rx.is_some() {
+                self.set_toast("Идёт планирование задачи — дождитесь плана");
+            }
             return;
         }
         let status = self.core.runner.status();
@@ -814,10 +844,6 @@ pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let profile = self.active_profile();
         // Модель берётся из сессии: в ней может быть назначена своя.
         let model = self.session_model();
-        // Корни фиксируем до заимствования чата: workspace задан на сессии.
-        let roots = self.current_roots();
-        // Подчинённые агенты тоже фиксируем заранее: список сессии приоритетнее.
-        let attached = self.session_subagents();
         let chat = match self.chat.as_mut() {
             Some(chat) => chat,
             None => return,
@@ -838,48 +864,408 @@ pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         placeholder.model = Some(model.clone());
         chat.messages.push(placeholder);
         let assistant_idx = chat.messages.len() - 1;
-        let stream_chat_id = chat.id.clone();
+        let chat_id = chat.id.clone();
         chat.touch();
         chat.agent = profile.name.clone();
-        // Запрос = системный промпт + вся история без плейсхолдера.
-        let mut messages = Vec::new();
-        let system = crate::client::effective_system_prompt(
-            &profile.system_prompt,
-            profile.output_mode,
+        let _ = self.save_chat_quiet();
+
+        // Обязательный пайплайн: сначала планирование A–D, потом исполнение E.
+        // Если в этом чате задача уже идёт — не планируем заново, продолжаем
+        // по её плану: повторная декомпозиция сбросила бы прогресс.
+        if self.config.pipeline_enabled && !self.continues_active_task(&chat_id) {
+            self.begin_planning(ctx, assistant_idx, payload.clone(), chat_id);
+        } else {
+            self.start_generation(ctx, assistant_idx);
+        }
+        self.stick_bottom = true;
+        self.save_chat();
+    }
+
+    /// Идёт ли в чате незавершённая задача, которую нужно продолжить.
+    fn continues_active_task(&self, chat_id: &str) -> bool {
+        let Some(state) = self.task_states.for_chat(chat_id) else {
+            return false;
+        };
+        // Продолжаем только уже исполняемую задачу. План, ждущий подтверждения,
+        // запускается кнопкой, а не новым сообщением.
+        if state.status != crate::taskstate::TaskStatus::Running {
+            return false;
+        }
+        !state.stages.is_empty()
+            && (state.current_stage.is_some() || state.next_pending().is_some())
+    }
+
+    fn save_chat_quiet(&mut self) -> anyhow::Result<()> {
+        if let Some(chat) = &self.chat {
+            storage::save_chat(&self.paths, chat)?;
+        }
+        Ok(())
+    }
+
+    // ---- Пайплайн A–F -------------------------------------------------------
+
+    /// Инструменты, доступные основному агенту: свои + субагентские.
+    pub fn tool_availability(&self) -> crate::pipeline::ToolAvailability {
+        let mut own: Vec<String> = self
+            .tools
+            .enabled_specs()
+            .iter()
+            .map(|spec| spec.name.clone())
+            .collect();
+        // Файловые инструменты есть всегда; без workspace они честно откажут.
+        for name in [
+            "create_file",
+            "edit_file",
+            "delete_file",
+            "mkdir",
+            "list_dir",
+            "tree",
+            "read_file",
+            "list_files",
+            "find_files",
+        ] {
+            if !own.iter().any(|have| have == name)
+                && self.tools.specs.iter().any(|spec| spec.name == name)
+            {
+                own.push(name.to_string());
+            }
+        }
+        let subs: Vec<(String, Vec<String>)> = self
+            .session_subagents()
+            .into_iter()
+            .map(|agent| {
+                let mut tools = own.clone();
+                tools.push(crate::subagents::DELEGATE_TOOL.to_string());
+                (agent.name, tools)
+            })
+            .collect();
+        crate::pipeline::ToolAvailability::new(own).with_subagents(subs)
+    }
+
+    /// Состояние задачи открытого чата.
+    pub fn current_task(&self) -> Option<&crate::taskstate::TaskState> {
+        let chat_id = self.chat.as_ref().map(|chat| chat.id.as_str())?;
+        self.task_states.for_chat(chat_id)
+    }
+
+    /// Запускает планирование A–D для задачи.
+    ///
+    /// Агент не действует, пока пайплайн не пройден: сначала два запроса
+    /// (декомпозиция и план) и локальный анализ выполнимости.
+    fn begin_planning(
+        &mut self,
+        ctx: &egui::Context,
+        assistant_idx: usize,
+        task: String,
+        chat_id: String,
+    ) {
+        let status = self.core.runner.status();
+        if !status.is_ready() {
+            self.set_toast("llama-server не готов для планирования");
+            return;
+        }
+        let availability = self.tool_availability();
+        let profile = self.active_profile();
+        let temperature = profile.temperature.unwrap_or(self.config.temperature);
+        let max_tokens = profile.max_tokens.unwrap_or(self.config.max_tokens);
+        let show_plan = self.config.show_plan_before_run;
+        let session_id = self
+            .active_session()
+            .map(|session| session.id.clone())
+            .unwrap_or_default();
+
+        let mut state = crate::pipeline::start_task(&task, &chat_id);
+        state.session_id = session_id;
+        let client = crate::client::LlamaClient::new(status.base_url(), status.model);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx_clone = ctx.clone();
+        self.core.spawn(async move {
+            let outcome = crate::pipeline::plan(
+                &client,
+                temperature,
+                max_tokens,
+                state,
+                &availability,
+                show_plan,
+            )
+            .await;
+            let _ = tx.send(outcome);
+            ctx_clone.request_repaint();
+        });
+        self.planning_rx = Some((rx, task, chat_id));
+        self.planning_target = Some(assistant_idx);
+        self.set_toast("Планирую задачу: A–D…");
+
+        // Плейсхолдер сразу показывает, что агент планирует, а не думает молча.
+        if let Some(chat) = self.chat.as_mut() {
+            if let Some(msg) = chat.messages.get_mut(assistant_idx) {
+                msg.content = "Планирую задачу: декомпозиция → инструменты → \
+                               выполнимость → план этапов…"
+                    .to_string();
+            }
+        }
+    }
+
+    /// Забирает результат планирования и переходит к исполнению либо к остановке.
+    fn poll_planning(&mut self, ctx: &egui::Context) {
+        let Some((rx, _task, _chat_id)) = self.planning_rx.as_mut() else {
+            return;
+        };
+        let outcome = match rx.try_recv() {
+            Ok(outcome) => outcome,
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(120));
+                return;
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                self.planning_rx = None;
+                self.set_toast("Планирование прервалось");
+                return;
+            }
+        };
+        self.planning_rx = None;
+        let assistant_idx = self.planning_target.take();
+
+        let state = outcome.state;
+        for warning in &outcome.warnings {
+            crate::storage::append_log(&self.paths.tasks_log(), &format!("Пайплайн: {warning}"));
+        }
+        crate::storage::append_log(
+            &self.paths.tasks_log(),
+            &format!(
+                "План задачи: {} подзадач, {} этапов, статус {}",
+                state.subtasks.len(),
+                state.stages.len(),
+                state.status.label()
+            ),
         );
-        // Подчинённые агенты уже зафиксированы в `attached` до займа чата.
+
+        // Остановка на этапе C: пользователь видит причину и ничего не делается.
+        if let Some(message) = outcome.blocked.clone() {
+            if let Some(chat) = self.chat.as_mut() {
+                if let Some(idx) = assistant_idx {
+                    if let Some(msg) = chat.messages.get_mut(idx) {
+                        msg.content = message.clone();
+                    }
+                }
+                chat.touch();
+            }
+            let mut event = ActionEvent::new(
+                "pipeline",
+                "Этап C: не хватает инструментов",
+                crate::context::truncate_chars(&message, 200),
+            );
+            event.ok = false;
+            event.output = message;
+            self.push_action(event);
+            self.task_states.persist(state);
+            self.set_toast("Остановлено: не хватает инструментов (этап C)");
+            self.save_chat();
+            ctx.request_repaint();
+            return;
+        }
+
+        // План готов: показываем его и ждём подтверждения, если так настроено.
+        let waiting = matches!(state.status, crate::taskstate::TaskStatus::Ready);
+        let plan_message = if waiting {
+            format!(
+                "**План готов.** Этапов: {}. Проверьте этапы над чатом и нажмите \
+                 «Запустить план».\n\n{}",
+                state.stages.len(),
+                plan_lines(&state)
+            )
+        } else {
+            format!(
+                "**Планирование завершено.** Выполняю этап 1 из {}.\n\n{}",
+                state.stages.len(),
+                plan_lines(&state)
+            )
+        };
+        if let Some(chat) = self.chat.as_mut() {
+            if let Some(idx) = assistant_idx {
+                if let Some(msg) = chat.messages.get_mut(idx) {
+                    msg.content = plan_message;
+                }
+            }
+            chat.touch();
+        }
+        let mut event = ActionEvent::new(
+            "pipeline",
+            "План этапов готов",
+            format!(
+                "{} этап(ов) · {}",
+                state.stages.len(),
+                state.status.label()
+            ),
+        );
+        event.output = state.summary();
+        self.push_action(event);
+        self.task_states.persist(state.clone());
+        self.plan_panel_open = true;
+
+        if waiting {
+            self.set_toast("План готов — проверьте этапы и подтвердите запуск");
+            self.save_chat();
+            ctx.request_repaint();
+            return;
+        }
+
+        // План не требует подтверждения: сразу исполняем.
+        let idx = self.plan_to_system(assistant_idx, "pipeline");
+        self.start_generation(ctx, idx);
+        ctx.request_repaint();
+    }
+
+    /// Оставляет план в истории и возвращает индекс нового плейсхолдера ответа.
+    ///
+    /// Генерация пишет в тот же слот, где показывался план, поэтому текст плана
+    /// переводится в system-сообщение, а для ответа создаётся новый слот.
+    fn plan_to_system(&mut self, assistant_idx: Option<usize>, agent: &str) -> usize {
+        let Some(chat) = self.chat.as_mut() else {
+            return 0;
+        };
+        let idx = assistant_idx.unwrap_or_else(|| chat.messages.len().saturating_sub(1));
+        if let Some(msg) = chat.messages.get_mut(idx) {
+            if msg.role == Role::Assistant && !msg.content.trim().is_empty() {
+                let content = msg.content.clone();
+                msg.role = Role::System;
+                msg.content = content;
+                msg.agent = Some(agent.to_string());
+                msg.model = None;
+                msg.tok_per_sec = None;
+                msg.think_secs = None;
+                msg.answer_secs = None;
+            }
+        }
+        let mut placeholder = ChatMessage::new(Role::Assistant, String::new());
+        placeholder.agent = Some(self.config.active_agent.clone());
+        chat.messages.push(placeholder);
+        chat.touch();
+        chat.messages.len() - 1
+    }
+
+    /// Подтверждение плана пользователем: этап E начинается.
+    pub fn approve_plan(&mut self, ctx: &egui::Context) {
+        let Some(chat_id) = self.chat.as_ref().map(|chat| chat.id.clone()) else {
+            return;
+        };
+        let Some(mut state) = self.task_states.for_chat(&chat_id).cloned() else {
+            self.set_toast("План не найден");
+            return;
+        };
+        if state.status != crate::taskstate::TaskStatus::Ready {
+            self.set_toast("План ещё не готов");
+            return;
+        }
+        state.status = crate::taskstate::TaskStatus::Running;
+        state.touch();
+        self.task_states.persist(state);
+        crate::storage::append_log(&self.paths.tasks_log(), "План подтверждён пользователем");
+        // План, показанный в плейсхолдере, остаётся в истории как system-сообщение.
+        let idx = self.plan_to_system(None, "pipeline");
+        self.start_generation(ctx, idx);
+        ctx.request_repaint();
+    }
+
+    /// Для тестов и CLI: прогоняет A–D без сети (вопросы к модели пропускаются).
+    #[allow(dead_code)]
+    pub fn plan_offline(&mut self, task: &str) -> crate::taskstate::TaskState {
+        let mut state = crate::pipeline::start_task(task, "offline");
+        let decomposition = crate::pipeline::parse_decomposition("", task);
+        crate::pipeline::apply_decomposition(&mut state, decomposition);
+        let availability = self.tool_availability();
+        crate::pipeline::apply_inventory(&mut state, &availability, "main");
+        crate::pipeline::apply_feasibility(&mut state, &availability);
+        let plan = crate::pipeline::parse_plan("", &state);
+        crate::pipeline::apply_plan(&mut state, plan, false);
+        state
+    }
+
+    /// Этап E: обычная генерация с состоянием задачи в системном промпте.
+    fn start_generation(&mut self, ctx: &egui::Context, assistant_idx: usize) {
+        let status = self.core.runner.status();
+        if !status.is_ready() {
+            self.set_toast("llama-server не готов — генерация отменена");
+            return;
+        }
+        // Правило пайплайна: действие начинается только после этапов A–D.
+        if self.config.pipeline_enabled {
+            if let Some(state) = self.current_task().cloned() {
+                let deny = crate::pipeline::ready_to_act(&state);
+                if !deny.is_empty() {
+                    if let Some(chat) = self.chat.as_mut() {
+                        if let Some(msg) = chat.messages.get_mut(assistant_idx) {
+                            msg.content = deny.clone();
+                        }
+                    }
+                    self.set_toast("Пайплайн не пройден — действие отменено");
+                    self.save_chat();
+                    return;
+                }
+            }
+        }
+        let profile = self.active_profile();
+        let model = self.session_model();
+        let roots = self.current_roots();
+        let attached = self.session_subagents();
+        let tools = self.tools_for_request();
+        let ctx_size = self.config.ctx_size;
+        let temperature = profile.temperature.unwrap_or(self.config.temperature);
+        let top_p = self.config.top_p;
+        let max_tokens = profile.max_tokens.unwrap_or(self.config.max_tokens);
+        let task_state = self
+            .chat
+            .as_ref()
+            .and_then(|chat| self.task_states.for_chat(&chat.id).cloned());
+
+        let Some(chat) = self.chat.as_mut() else {
+            return;
+        };
+        // Запрос = системный промпт + состояние задачи + история.
+        let mut messages = Vec::new();
+        let system =
+            crate::client::effective_system_prompt(&profile.system_prompt, profile.output_mode);
         let subs_prompt = crate::subagents::agents_prompt(&attached);
         let system = if subs_prompt.trim().is_empty() {
             system
         } else {
             format!("{system}\n\n{subs_prompt}")
         };
-        // Явно сообщаем модели про два корня и правило резолва путей.
-        let roots_prompt = roots.prompt_section();
-        let system = format!("{system}\n\n{roots_prompt}");
+        let system = format!("{system}\n\n{}", roots.prompt_section());
+        // Компактное состояние задачи вместо всей истории: так модель видит
+        // текущий этап, сделанное и блокеры даже после сжатия контекста.
+        let system = match &task_state {
+            Some(state) => format!("{system}\n\n{}", state.context_block()),
+            None => system,
+        };
         if !system.trim().is_empty() {
             messages.push(RequestMessage::system(system));
         }
-        // История ограничена бюджетом контекста, иначе длинный чат ломает модель.
-        messages.extend(build_history(chat, history_budget_chars(self.config.ctx_size)));
+        messages.extend(build_history(chat, history_budget_chars(ctx_size)));
 
         let request = ChatRequest {
             messages,
-            temperature: profile.temperature.unwrap_or(self.config.temperature),
-            top_p: self.config.top_p,
-            max_tokens: profile.max_tokens.unwrap_or(self.config.max_tokens),
+            temperature,
+            top_p,
+            max_tokens,
             stop: profile.stop.clone(),
             output_mode: profile.output_mode,
             stream: true,
-            tools: self.tools_for_request(),
+            tools,
             tool_choice: None,
         };
+
+        let stream_chat_id = chat.id.clone();
+        if let Some(msg) = chat.messages.get_mut(assistant_idx) {
+            msg.content.clear();
+        }
+        chat.touch();
 
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_flag = Arc::clone(&cancel);
         let client = crate::client::LlamaClient::new(status.base_url(), model.clone());
-        let ctx = ctx.clone();
+        let ctx_clone = ctx.clone();
         self.core.spawn(async move {
             tokio::select! {
                 result = client.stream(&request, Some(tx.clone())) => {
@@ -891,10 +1277,9 @@ pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
                     let _ = tx.send(StreamEvent::Cancelled);
                 }
             }
-            ctx.request_repaint();
+            ctx_clone.request_repaint();
         });
 
-        let _ = self.save_chat_quiet();
         self.stream = Some(LiveStream {
             rx,
             cancel,
@@ -907,15 +1292,81 @@ pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
             reasoning: String::new(),
             deltas: 0,
         });
-        self.stick_bottom = true;
-        self.save_chat();
     }
 
-    fn save_chat_quiet(&mut self) -> anyhow::Result<()> {
-        if let Some(chat) = &self.chat {
-            storage::save_chat(&self.paths, chat)?;
+    /// Этап E: закрывает текущий этап плана результатом ответа модели.
+    ///
+    /// Состояние пишется на диск сразу после шага — не в конце задачи.
+    pub fn advance_task_state(&mut self, result: &str) {
+        let Some(chat_id) = self.chat.as_ref().map(|chat| chat.id.clone()) else {
+            return;
+        };
+        let Some(mut state) = self.task_states.for_chat(&chat_id).cloned() else {
+            return;
+        };
+        if state.status != crate::taskstate::TaskStatus::Running {
+            return;
         }
-        Ok(())
+        let current = state
+            .current_stage
+            .clone()
+            .or_else(|| state.next_pending().map(|stage| stage.id.clone()));
+        let Some(stage_id) = current else {
+            return;
+        };
+        crate::pipeline::begin_stage(&mut state, &stage_id);
+        let snippet = crate::context::truncate_chars(result.trim(), 300);
+        let ok = !result.trim().is_empty();
+        crate::pipeline::complete_stage(&mut state, &stage_id, snippet, ok);
+        self.task_states.persist(state.clone());
+        let (done, total) = state.progress();
+        crate::storage::append_log(
+            &self.paths.tasks_log(),
+            &format!("Этап {stage_id} закрыт ({done}/{total}), статус {}", state.status.label()),
+        );
+        if state.status == crate::taskstate::TaskStatus::Done {
+            // Требование к F: сверка критериев и итоговая сводка.
+            let summary = crate::pipeline::finish(&mut state);
+            self.task_states.persist(state);
+            let mut event = ActionEvent::new("pipeline", "Задача завершена", "этап F: сверка");
+            event.output = summary;
+            self.push_action(event);
+        }
+    }
+
+    /// Этап E: отклонение от плана (сбой инструмента, ошибка генерации).
+    ///
+    /// Требование: при отклонении агент корректирует план и фиксирует причину,
+    /// а не «молча пробует ещё раз».
+    pub fn record_deviation(&mut self, reason: &str) {
+        let Some(chat_id) = self.chat.as_ref().map(|chat| chat.id.clone()) else {
+            return;
+        };
+        let Some(mut state) = self.task_states.for_chat(&chat_id).cloned() else {
+            return;
+        };
+        if state.stages.is_empty() {
+            return;
+        }
+        let stage_id = state
+            .current_stage
+            .clone()
+            .or_else(|| state.next_pending().map(|stage| stage.id.clone()))
+            .unwrap_or_default();
+        if stage_id.is_empty() {
+            return;
+        }
+        // Причина отклонения — в состояние, этап остаётся исполняемым:
+        // пользователь видит, что первый подход не сработал.
+        state.note_deviation(format!("этап {stage_id}: {reason}"));
+        self.task_states.persist(state);
+        crate::storage::append_log(
+            &self.paths.tasks_log(),
+            &format!(
+                "Отклонение на этапе {stage_id}: {}",
+                crate::context::truncate_chars(reason, 200)
+            ),
+        );
     }
 
     fn stop_stream(&mut self) {
@@ -1082,6 +1533,8 @@ pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         if let Some(outcome) = &done {
             self.core.runner.report_tok_per_sec(outcome.tok_per_sec);
             self.live_tps = outcome.tok_per_sec;
+            // Этап E: результат этапа фиксируется сразу после ответа модели.
+            self.advance_task_state(&outcome.text);
             // Событие в историю: агент ответил (с таймингами и скоростью).
             let mut event = ActionEvent::new(
                 "answer",
@@ -1102,6 +1555,8 @@ pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         }
         let had_error = failed.is_some();
         if let Some(err) = failed {
+            // Этап E: сбой — отклонение от плана, причина фиксируется сразу.
+            self.record_deviation(&err);
             self.set_toast(format!("Ошибка генерации: {err}"));
             self.push_action(ActionEvent {
                 kind: "error",
@@ -1169,6 +1624,13 @@ pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         // Workspace сессии прокидывается в тулзы: пути резолвятся от проекта.
         let mut registry = self.tools.clone();
         registry.set_workspace(self.current_roots().workspace);
+        // Кто именно пишет файлы — видно в data/logs/files.log.
+        let chat_id = self.chat.as_ref().map(|chat| chat.id.clone()).unwrap_or_default();
+        let session_id = self
+            .active_session()
+            .map(|session| session.id.clone())
+            .unwrap_or_default();
+        registry.set_actor(crate::filetools::Actor::main(chat_id, session_id));
         let core = Arc::clone(&self.core);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let calls_for_stream = calls.clone();
@@ -1267,6 +1729,14 @@ pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         }
         let profile = self.active_profile();
         let model = status.model.clone();
+        // Компактная сводка задачи подставляется и в продолжение после
+        // инструментов: модель должна помнить, на каком этапе она находится.
+        let task_block = self
+            .chat
+            .as_ref()
+            .and_then(|chat| self.task_states.for_chat(&chat.id).cloned())
+            .map(|state| state.context_block())
+            .unwrap_or_default();
 
         let Some(chat) = self.chat.as_mut() else {
             return;
@@ -1274,7 +1744,11 @@ pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
 
         // Собираем историю + синтетический обмен tool-результатами.
         let mut messages = Vec::new();
-        let system = crate::client::effective_system_prompt(&profile.system_prompt, profile.output_mode);
+        let mut system =
+            crate::client::effective_system_prompt(&profile.system_prompt, profile.output_mode);
+        if !task_block.trim().is_empty() {
+            system = format!("{system}\n\n{task_block}");
+        }
         if !system.trim().is_empty() {
             messages.push(RequestMessage::system(system));
         }
@@ -1705,7 +2179,7 @@ pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
             } else {
                 "Workspace не задан — агент работает только в homespace".to_string()
             };
-            icons::toolbar_button(ui, Icon::Folder, 18.0, color, &tip);
+                    icons::toolbar_button(ui, Icon::Layers, 18.0, color, &tip);
 
             let label = if has_ws {
                 truncate(&session.workspace, 58)
@@ -1892,8 +2366,265 @@ pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         }
     }
 
+    /// Полоса плана этапов: прогресс A–F и подтверждение запуска.
+    fn plan_bar(&mut self, ui: &mut egui::Ui) {
+        let Some(state) = self.current_task().cloned() else {
+            return;
+        };
+        // Нечего показывать: всё сделано и старых блокеров нет.
+        if !state.is_planned()
+            && !state.status.is_active()
+            && state.status != crate::taskstate::TaskStatus::Blocked
+        {
+            return;
+        }
+        // Подзадачам нужен признак «идёт планирование» — это видно по статусу.
+
+        let show_plan = self.config.show_plan_before_run;
+        let phase = crate::pipeline::phase_line(&state, show_plan);
+        let (done, total) = state.progress();
+        let color = match state.status {
+            crate::taskstate::TaskStatus::Blocked => RED,
+            crate::taskstate::TaskStatus::Failed => RED,
+            crate::taskstate::TaskStatus::AwaitingApproval
+            | crate::taskstate::TaskStatus::Ready => YELLOW,
+            crate::taskstate::TaskStatus::Done => crate::theme::GREEN,
+            _ => ACCENT,
+        };
+
+        let mut approve = false;
+        let mut toggle = false;
+        let mut forget = false;
+
+        egui::Frame::new()
+            .fill(PANEL_2)
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(8, 5))
+            .stroke(Stroke::new(1.0_f32, crate::theme::with_alpha(color, 90)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    icons::draw(ui.painter(), Icon::Pipeline, rect, color, 1.5);
+                    ui.label(
+                        RichText::new(format!("Задача · {phase}"))
+                            .size(11.0)
+                            .strong()
+                            .color(color),
+                    );
+                    if total > 0 {
+                        ui.label(
+                            RichText::new(format!("{done}/{total}"))
+                                .size(10.5)
+                                .monospace()
+                                .color(MUTED),
+                        );
+                        // Компактный прогресс этапов.
+                        let width = 70.0;
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(width, 6.0), Sense::hover());
+                        ui.painter().rect_filled(rect, 3.0, PANEL_3);
+                        let filled = (done as f32 / total as f32).clamp(0.0, 1.0);
+                        if filled > 0.0 {
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(
+                                    rect.min,
+                                    Vec2::new(width * filled, 6.0),
+                                ),
+                                3.0,
+                                color,
+                            );
+                        }
+                    }
+                    if !state.blockers.is_empty() {
+                        ui.label(
+                            RichText::new(format!("блокеров: {}", state.blockers.len()))
+                                .size(10.0)
+                                .color(RED),
+                        )
+                        .on_hover_text(
+                            state
+                                .blockers
+                                .iter()
+                                .map(|blocker| blocker.reason.clone())
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        );
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new(
+                                RichText::new(if self.plan_panel_open {
+                                    "скрыть план"
+                                } else {
+                                    "план"
+                                })
+                                .size(10.0),
+                            ))
+                            .clicked()
+                        {
+                            toggle = true;
+                        }
+                        if state.status == crate::taskstate::TaskStatus::Ready
+                            && ui
+                                .add(egui::Button::new(
+                                    RichText::new("Запустить план").size(10.5).color(YELLOW),
+                                ))
+                                .clicked()
+                        {
+                            approve = true;
+                        }
+                        if matches!(
+                            state.status,
+                            crate::taskstate::TaskStatus::Done
+                                | crate::taskstate::TaskStatus::Failed
+                                | crate::taskstate::TaskStatus::Blocked
+                        ) && ui
+                            .add(egui::Button::new(
+                                RichText::new("забыть задачу").size(9.5),
+                            ))
+                            .clicked()
+                        {
+                            forget = true;
+                        }
+                    });
+                });
+
+                if self.plan_panel_open && !state.stages.is_empty() {
+                    ui.add_space(3.0);
+                    for (idx, stage) in state.stages.iter().enumerate() {
+                        let (mark, stage_color) = match stage.status {
+                            crate::taskstate::StageStatus::Done => {
+                                ("●", crate::theme::GREEN)
+                            }
+                            crate::taskstate::StageStatus::Running => ("◐", ACCENT),
+                            crate::taskstate::StageStatus::Failed => ("✕", RED),
+                            crate::taskstate::StageStatus::Skipped => ("–", MUTED),
+                            crate::taskstate::StageStatus::Pending => ("○", MUTED),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{}.", idx + 1))
+                                    .size(9.5)
+                                    .monospace()
+                                    .color(FAINT),
+                            );
+                            ui.label(
+                                RichText::new(mark).size(10.0).color(stage_color),
+                            );
+                            ui.label(
+                                RichText::new(truncate(&stage.title, 60))
+                                    .size(10.5)
+                                    .color(if stage.status
+                                        == crate::taskstate::StageStatus::Done
+                                    {
+                                        MUTED
+                                    } else {
+                                        TEXT
+                                    }),
+                            )
+                            .on_hover_text(wp(&format!(
+                                "{} · статус: {} · инструменты: {}\nрезультат: {}",
+                                stage.title,
+                                stage.status.label(),
+                                if stage.tools.is_empty() {
+                                    "—".to_string()
+                                } else {
+                                    stage.tools.join(", ")
+                                },
+                                if stage.result.trim().is_empty() {
+                                    "—".to_string()
+                                } else {
+                                    stage.result.clone()
+                                }
+                            )));
+                            if !stage.tools.is_empty() {
+                                ui.label(
+                                    RichText::new(format!("[{}]", stage.tools.join(",")))
+                                        .size(9.0)
+                                        .monospace()
+                                        .color(FAINT),
+                                );
+                            }
+                        });
+                    }
+                }
+
+                // Подзадачи этапа A: цель и критерий готовности видны сразу.
+                if self.plan_panel_open && !state.subtasks.is_empty() {
+                    ui.add_space(3.0);
+                    for subtask in &state.subtasks {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(subtask.status.glyph())
+                                    .size(9.5)
+                                    .color(match subtask.status {
+                                        crate::taskstate::SubtaskStatus::Done => {
+                                            crate::theme::GREEN
+                                        }
+                                        crate::taskstate::SubtaskStatus::Failed => RED,
+                                        _ => FAINT,
+                                    }),
+                            );
+                            ui.label(
+                                RichText::new(truncate(&subtask.goal, 58))
+                                    .size(10.0)
+                                    .color(if subtask.status
+                                        == crate::taskstate::SubtaskStatus::Done
+                                    {
+                                        MUTED
+                                    } else {
+                                        TEXT
+                                    }),
+                            )
+                            .on_hover_text(wp(&format!(
+                                "{}\nстатус: {}\nкритерий готовности: {}\nинструменты: {}",
+                                subtask.goal,
+                                subtask.status.label(),
+                                if subtask.done_criteria.trim().is_empty() {
+                                    "—".to_string()
+                                } else {
+                                    subtask.done_criteria.clone()
+                                },
+                                if subtask.tools.is_empty() {
+                                    "—".to_string()
+                                } else {
+                                    subtask.tools.join(", ")
+                                }
+                            )));
+                        });
+                    }
+                }
+            });
+
+        if toggle {
+            self.plan_panel_open = !self.plan_panel_open;
+        }
+        if approve {
+            self.approve_plan(ui.ctx());
+        }
+        if forget {
+            if let Some(chat_id) = self.chat.as_ref().map(|chat| chat.id.clone()) {
+                self.task_states.remove(&chat_id);
+                let _ = self.task_states.save();
+                self.set_toast("Состояние задачи сброшено");
+            }
+        }
+    }
+
     /// Немедленно очищает историю текущего чата.
     fn clear_context_now(&mut self) {
+        // Состояние задачи живёт отдельно от истории, но при явной очистке
+        // контекста задача тоже сбрасывается: пользователь начал заново.
+        if let Some(chat_id) = self.chat.as_ref().map(|chat| chat.id.clone()) {
+            if self.task_states.remove(&chat_id) {
+                let _ = self.task_states.save();
+                crate::storage::append_log(
+                    &self.paths.tasks_log(),
+                    &format!("Состояние задачи чата {chat_id} сброшено вместе с контекстом"),
+                );
+            }
+        }
         if let Some(chat) = self.chat.as_mut() {
             chat.messages.clear();
             chat.touch();
@@ -2332,6 +3063,7 @@ pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         }
 
         let source_title = source.title.clone();
+        let source_session = source.session_id.clone();
         let prompt = crate::context::summary_prompt(&source.messages);
         let request = ChatRequest {
             messages: vec![
@@ -2361,6 +3093,8 @@ pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let _ = storage::save_chat(&self.paths, &chat);
         self.summary_rx = Some((rx, chat.id.clone(), source_title));
         self.summary_pending_chat = Some(chat);
+        // Пометка для переноса состояния задачи: запоминаем источник.
+        self.summary_source = Some((source_id, source_session));
         self.set_toast("Сжимаю контекст исходного чата…");
     }
 
@@ -2417,11 +3151,44 @@ pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         }
         let _ = storage::save_chat(&self.paths, &chat);
         let tokens = crate::client::estimate_tokens(&summary);
+        // Состояние задачи переезжает вместе с контекстом: если у чата-источника
+        // оно есть, оно переносится с пометкой «откуда».
+        let mut transferred_note = String::new();
+        if let Some((source_chat, _source_session)) = self.summary_source.take() {
+            if let Some(state) =
+                self.task_states
+                    .transfer_to(&source_chat, &chat.id, &source_title)
+            {
+                let (done, total) = state.progress();
+                transferred_note = format!(
+                    "\nСостояние задачи перенесено: {} подзадач, этапов {}/{}.",
+                    state.subtasks.len(),
+                    done,
+                    total
+                );
+                // Пометка в чате: видно, откуда пришла задача.
+                let mut mark = ChatMessage::new(
+                    Role::System,
+                    format!(
+                        "[перенесено из чата {source_title}] Задача «{}», этапов {}/{}.\n\
+                         Перенесено состояние, а не история: сводка выше — сжатая.",
+                        crate::taskstate::one_line(&state.task, 160),
+                        done,
+                        total
+                    ),
+                );
+                mark.agent = Some("pipeline".to_string());
+                chat.messages.push(mark);
+                let _ = storage::save_chat(&self.paths, &chat);
+            }
+        }
         storage::append_log(
             &self.paths.tasks_log(),
             &format!(
-                "Контекст передан: «{source_title}» -> «{}» ({} ток.)",
-                chat.title, tokens
+                "Контекст передан: «{source_title}» -> «{}» ({} ток.){}",
+                chat.title,
+                tokens,
+                transferred_note.replace('\n', " ")
             ),
         );
         self.finish_open_new_chat(chat);
@@ -2534,6 +3301,25 @@ pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let chat_model = status.model.clone();
         // Субагент работает в том же workspace, что и основной агент.
         let workspace = self.current_roots().workspace;
+        // Часть состояния задачи и список инструментов уходят субагенту:
+        // он получает свою подзадачу, критерий готовности и честный снимок тулзов.
+        let availability = self.tool_availability();
+        let parent_state = self.current_task().cloned();
+        let chat_id = self.chat.as_ref().map(|chat| chat.id.clone()).unwrap_or_default();
+        let session_id = self
+            .active_session()
+            .map(|session| session.id.clone())
+            .unwrap_or_default();
+        let parent_state = parent_state.map(|mut state| {
+            state.chat_id = chat_id.clone();
+            state
+        });
+        // Базовый реестр для субагентов: их workspace и свои спецификации.
+        let tools_for_subagent = {
+            let mut registry = self.tools.clone();
+            registry.set_workspace(workspace.clone());
+            registry
+        };
         self.core.spawn(async move {
             let mut results = Vec::new();
             for (agent, task) in planned {
@@ -2543,13 +3329,36 @@ pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
                     agent.model.clone()
                 };
                 let client = crate::client::LlamaClient::new(base_url.clone(), model);
-                let result = crate::subagents::delegate_in(
+                // Реестр субагента: тот же workspace, своя отметка в журнале
+                // файловых операций (`subagent:<имя>`).
+                let mut sub_tools = tools_for_subagent.clone();
+                sub_tools.set_actor(crate::filetools::Actor::subagent(
+                    agent.name.clone(),
+                    session_id.clone(),
+                ));
+                let brief = crate::subagents::DelegateBrief {
+                    state: parent_state
+                        .as_ref()
+                        .map(|state| {
+                            crate::taskstate::TaskStateStore::part_for_subagent(
+                                state,
+                                &agent.id,
+                                &task,
+                            )
+                        }),
+                    availability: availability.clone(),
+                    parent_chat: chat_id.clone(),
+                    session_id: session_id.clone(),
+                    tools: Some(sub_tools),
+                };
+                let result = crate::subagents::delegate_full(
                     &paths,
                     &micro,
                     &agent,
                     &task,
                     &client,
                     workspace.clone(),
+                    brief,
                 )
                 .await;
                 results.push(result);
@@ -2584,10 +3393,17 @@ pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
 
         let mut block = String::new();
         for result in &results {
+            let status = if result.ok {
+                "готово".to_string()
+            } else if let Some(reason) = &result.escalation {
+                format!("эскалация: {reason}")
+            } else {
+                "ошибка".to_string()
+            };
             block.push_str(&format!(
                 "### Субагент «{}» — {}\n{}\n\n",
                 result.agent,
-                if result.ok { "готово" } else { "ошибка" },
+                status,
                 result.content.trim()
             ));
             crate::storage::append_log(
@@ -2604,21 +3420,85 @@ pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         // История действий: делегирование субагенту — отдельный узел с тегом.
         for result in &results {
             let mut event = ActionEvent::new(
-                if result.ok { "delegate" } else { "error" },
+                if result.escalation.is_some() {
+                    "escalation"
+                } else if result.ok {
+                    "delegate"
+                } else {
+                    "error"
+                },
                 format!("Субагент «{}»", result.agent),
                 crate::context::truncate_chars(&result.summary, 200),
             );
             event.ok = result.ok;
             event.output = result.content.clone();
-            event.detail = format!(
-                "шаги: {}",
-                if result.steps.is_empty() {
-                    "—".to_string()
-                } else {
-                    result.steps.join(" → ")
-                }
-            );
+            event.detail = format!("шаги: {}", result.steps_label());
+            // Состояние задачи субагента тоже попадает в историю: видно,
+            // на каком этапе он остановился и что успел закрыть.
+            if let Some(state) = &result.task_state {
+                let (done, total) = state.progress();
+                event.detail.push_str(&format!(
+                    " · этапов {done}/{total} · {}",
+                    state.status.label()
+                ));
+            }
             self.push_action(event);
+        }
+
+        // Эскалация: правило — не «доделать как-нибудь», а честный сигнал наверх.
+        let escalations: Vec<&crate::subagents::DelegateResult> = results
+            .iter()
+            .filter(|result| result.needs_escalation())
+            .collect();
+        if !escalations.is_empty() {
+            let reasons: Vec<String> = escalations
+                .iter()
+                .map(|result| {
+                    format!(
+                        "«{}»: {}",
+                        result.agent,
+                        result.escalation.clone().unwrap_or_default()
+                    )
+                })
+                .collect();
+            let note = format!(
+                "Эскалация подзадач (этап C субагента):\n- {}\n\n\
+                 Решение за основным агентом: выполнить самому, передать другому \
+                 субагенту или вернуть пользователю.",
+                reasons.join("\n- ")
+            );
+            if let Some(chat_id) = self.chat.as_ref().map(|chat| chat.id.clone()) {
+                if let Some(mut state) = self.task_states.for_chat(&chat_id).cloned() {
+                    state.add_blocker(format!(
+                        "эскалация субагентов: {}",
+                        reasons.join("; ")
+                    ));
+                    self.task_states.persist(state);
+                }
+            }
+            let mut event = ActionEvent::new(
+                "escalation",
+                "Эскалация субагента",
+                crate::context::truncate_chars(&reasons.join("; "), 220),
+            );
+            event.ok = false;
+            event.output = note.clone();
+            self.push_action(event);
+            self.set_toast("Субагент просит эскалацию: см. «Действия»");
+            if let Some(chat) = self.chat.as_mut() {
+                chat.messages.push(ChatMessage {
+                    role: Role::System,
+                    content: note,
+                    timestamp: storage::now_unix(),
+                    agent: Some("escalation".to_string()),
+                    model: None,
+                    tok_per_sec: None,
+                    think_secs: None,
+                    answer_secs: None,
+                });
+                chat.touch();
+            }
+            self.save_chat();
         }
 
         // Результаты — одним сообщением: модель увидит их в контексте,
@@ -2805,7 +3685,7 @@ pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         ui.horizontal(|ui| {
             icons::toolbar_button(
                 ui,
-                Icon::Folder,
+                Icon::Layers,
                 14.0,
                 if has_ws { ACCENT } else { MUTED },
                 "Рабочая папка для этой команды",
@@ -3227,7 +4107,7 @@ fn top_bar(&mut self, ctx: &egui::Context) {
                         if icons::toolbar_button(ui, Icon::Gear, 26.0, TEXT, "Настройки").clicked() {
                             self.settings.open = !self.settings.open;
                         }
-                        icons::toolbar_button(ui, Icon::Brain, 22.0, MUTED, &format!(
+                        icons::toolbar_button(ui, Icon::Wrench, 22.0, MUTED, &format!(
                             "Инструменты: {}",
                             if self.config.tools_enabled {
                                 if self.tools.is_empty() {
@@ -3243,7 +4123,7 @@ fn top_bar(&mut self, ctx: &egui::Context) {
                         let ctx_color = if self.context_history_open { ACCENT } else { MUTED };
                         if icons::toolbar_button(
                             ui,
-                            Icon::Chat,
+                            Icon::List,
                             22.0,
                             ctx_color,
                             "История контекста",
@@ -3251,6 +4131,28 @@ fn top_bar(&mut self, ctx: &egui::Context) {
                         .clicked()
                         {
                             self.context_history_open = !self.context_history_open;
+                        }
+                        // План этапов текущей задачи: видимость панели над чатом.
+                        if let Some(state) = self.current_task() {
+                            let plan_color = match state.status {
+                                crate::taskstate::TaskStatus::Blocked
+                                | crate::taskstate::TaskStatus::Failed => RED,
+                                crate::taskstate::TaskStatus::Done => crate::theme::GREEN,
+                                crate::taskstate::TaskStatus::Ready
+                                | crate::taskstate::TaskStatus::AwaitingApproval => YELLOW,
+                                _ => ACCENT,
+                            };
+                            let tip = format!(
+                                "План задачи: {} · этапов {}/{}",
+                                state.status.label(),
+                                state.progress().0,
+                                state.progress().1
+                            );
+                            if icons::toolbar_button(ui, Icon::Pipeline, 22.0, plan_color, &tip)
+                                .clicked()
+                            {
+                                self.plan_panel_open = !self.plan_panel_open;
+                            }
                         }
                         // Субагенты: сколько подключено к текущему чату.
                         let subs_color = if self.config.chat_subagents.is_empty() {
@@ -3260,7 +4162,7 @@ fn top_bar(&mut self, ctx: &egui::Context) {
                         };
                         if icons::toolbar_button(
                             ui,
-                            Icon::Folder,
+                            Icon::Agent,
                             22.0,
                             subs_color,
                             &format!(
@@ -3302,7 +4204,7 @@ fn top_bar(&mut self, ctx: &egui::Context) {
                         }
                         if icons::toolbar_button(
                             ui,
-                            Icon::Log,
+            Icon::Terminal,
                             24.0,
                             TEXT,
                             "Журнал llama-server",
@@ -3561,7 +4463,8 @@ let query = self.search.trim().to_lowercase();
 
         if let Some(err) = self.attach_error.clone() {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(err).size(10.0).color(RED));
+                // Перенос по словам: плашка ошибки не должна рвать слова.
+                ui.label(RichText::new(wp(&err)).size(10.0).color(RED));
                 if ui.small_button("скрыть").clicked() {
                     self.attach_error = None;
                 }
@@ -3680,7 +4583,7 @@ let query = self.search.trim().to_lowercase();
                              иначе она отвечает JSON-вызовами вместо ответа",
                         )
                     };
-                    if icons::toolbar_button(ui, Icon::Brain, 16.0, color, tip).clicked() {
+            if icons::toolbar_button(ui, Icon::Wrench, 16.0, color, tip).clicked() {
                         self.settings.open = true;
                         self.settings.tab = crate::ui_settings::SettingsTab::Agents;
                     }
@@ -3805,7 +4708,7 @@ let query = self.search.trim().to_lowercase();
                             if self.voice_status.recording {
                                 Icon::Stop
                             } else {
-                                Icon::Play
+                                Icon::Mic
                             },
                             22.0,
                             rec_color,
@@ -3827,7 +4730,11 @@ let query = self.search.trim().to_lowercase();
                         }
                         if let Some(message) = &self.voice_status.message {
                             ui.label(
-                                RichText::new(truncate(message, 46))
+                                RichText::new(crate::wraptext::wrap(
+                                    message,
+                                    40,
+                                    crate::wraptext::MIN_FRAGMENT,
+                                ))
                                     .size(9.5)
                                     .color(if self.voice_status.is_error { RED } else { MUTED }),
                             );
@@ -3862,7 +4769,7 @@ let query = self.search.trim().to_lowercase();
                     // Табы средней области: общение и действия агента.
                     for (tab, label, icon) in [
                         (MainTab::Chat, "Общение", Icon::Chat),
-                        (MainTab::Actions, "Действия", Icon::Cubes),
+                        (MainTab::Actions, "Действия", Icon::Pipeline),
                     ] {
                         let active = self.main_tab == tab;
                         if segment_tab_icon(ui, label, icon, active, 108.0) {
@@ -3953,6 +4860,8 @@ let query = self.search.trim().to_lowercase();
                 // Управление контекстом: лимиты, очистка, автосжатие.
                 self.context_bar(ui);
                 ui.add_space(4.0);
+                // План этапов агента: виден до начала исполнения.
+                self.plan_bar(ui);
 
                 // Вкладка «Действия» показывает нод-историю агента вместо чата.
                 if self.main_tab == MainTab::Actions {
@@ -4290,13 +5199,28 @@ let query = self.search.trim().to_lowercase();
             .anchor(Align2::CENTER_BOTTOM, [0.0, -18.0])
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
+                // Плашка не шире окна: длинный текст переносится по словам.
+                let max_width = (ctx.screen_rect().width() - 120.0).clamp(320.0, 720.0);
+                // Ширину переводим в символы: перенос считается по фактическому месту.
+                let wrapped = crate::wraptext::wrap_for_width(
+                    &text,
+                    max_width - 28.0,
+                    crate::wraptext::MIN_FRAGMENT,
+                );
                 egui::Frame::new()
                     .fill(PANEL_3)
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::symmetric(14, 8))
                     .stroke(Stroke::new(1.0_f32, BORDER))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(text).size(12.5).color(TEXT));
+                        ui.set_max_width(max_width);
+                        // Перенос делаем сами: egui рвёт строку в любом месте,
+                        // и в плашке появлялись строки из одной буквы.
+                        ui.label(
+                            RichText::new(wrapped)
+                                .size(12.5)
+                                .color(TEXT),
+                        );
                     });
             });
     }
@@ -4403,9 +5327,9 @@ fn session_node_ui(
         ui.horizontal(|ui| {
             // Раскрытие узла.
             let arrow = if session.expanded {
-                Icon::ArrowDown
+                Icon::ChevronDown
             } else {
-                Icon::ArrowUp
+                Icon::ChevronRight
             };
             if icons::toolbar_button(ui, arrow, 13.0, MUTED, "Развернуть/свернуть").clicked() {
                 *action = Some(SidebarAction::ToggleSession(session.id.clone()));
@@ -4413,7 +5337,7 @@ fn session_node_ui(
             // Индикатор workspace.
             if icons::toolbar_button(
                 ui,
-                Icon::Folder,
+                Icon::Layers,
                 13.0,
                 if session.has_workspace() {
                     ACCENT
@@ -4448,7 +5372,9 @@ fn session_node_ui(
                 "Агенты сессии: {}",
                 session.agents_summary()
             );
-            if icons::toolbar_button(ui, Icon::Gear, 13.0, gear_color, &gear_tip).clicked() {
+            // Команда агентов сессии — фигура с подчинённым узлом, а не шестерёнка:
+            // шестерёнка означает настройки и стоит в топбаре.
+            if icons::toolbar_button(ui, Icon::Agent, 14.0, gear_color, &gear_tip).clicked() {
                 *action = Some(SidebarAction::EditAgents(session.id.clone()));
             }
             if response.clicked() {
@@ -4725,12 +5651,11 @@ fn message_card(
                         );
                     }
                 }
-                // Два маленьких таймера: «думала» и «писала».
                 // Два маленьких таймера: «думала» и «писала». Иконки векторные —
                 // символы вроде ⏳/▶ в шрифтах egui отсутствуют и превращаются в квадратики.
                 if let Some(think) = message.think_secs {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
-                    icons::draw(ui.painter(), Icon::Clock, r, MUTED, 1.2);
+                    icons::draw(ui.painter(), Icon::Hourglass, r, MUTED, 1.3);
                     ui.label(
                         RichText::new(format_secs(think))
                             .size(9.5)
@@ -4741,7 +5666,7 @@ fn message_card(
                 }
                 if let Some(answer) = message.answer_secs {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
-                    icons::draw(ui.painter(), Icon::Play, r, MUTED, 1.2);
+                    icons::draw(ui.painter(), Icon::Bolt, r, MUTED, 1.2);
                     ui.label(
                         RichText::new(format_secs(answer))
                             .size(9.5)
@@ -4790,7 +5715,7 @@ fn message_card(
                             }
                         } else if icons::toolbar_button(
                             ui,
-                            Icon::Wave,
+                            Icon::Speaker,
                             20.0,
                             MUTED,
                             "Озвучить ответ",
@@ -5033,6 +5958,39 @@ pub fn truncate(text: &str, max: usize) -> String {
     }
 }
 
+/// Перенос текста по словам для тостов, плашек и подсказок.
+fn wp(text: &str) -> String {
+    crate::wraptext::wrap(text, 74, crate::wraptext::MIN_FRAGMENT)
+}
+
+/// План этапов как markdown-список для сообщения в чате.
+fn plan_lines(state: &crate::taskstate::TaskState) -> String {
+    let mut out = String::new();
+    for (idx, stage) in state.stages.iter().enumerate() {
+        let tools = if stage.tools.is_empty() {
+            String::new()
+        } else {
+            format!(" · `{}`", stage.tools.join("`, `"))
+        };
+        out.push_str(&format!(
+            "{}. {}{}\n",
+            idx + 1,
+            stage.title,
+            tools
+        ));
+    }
+    out.push_str("\nПодзадачи (критерий готовности):\n");
+    for subtask in &state.subtasks {
+        let criteria = if subtask.done_criteria.trim().is_empty() {
+            "—".to_string()
+        } else {
+            subtask.done_criteria.clone()
+        };
+        out.push_str(&format!("- {} — _{criteria}_\n", subtask.goal));
+    }
+    out.trim_end().to_string()
+}
+
 /// Убирает служебный блок вызова инструмента из текста ответа.
 fn strip_tool_block(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -5167,6 +6125,7 @@ impl eframe::App for SoloApp {
 
         self.poll_stream(ctx);
         self.poll_tool_results(ctx);
+        self.poll_planning(ctx);
         self.poll_compression(ctx);
         self.poll_delegation(ctx);
         self.poll_command(ctx);
@@ -5186,7 +6145,10 @@ impl eframe::App for SoloApp {
         }
         self.poll_command_dir(ctx);
 
-        if self.stream.is_some() || matches!(self.status.phase, Phase::Starting | Phase::Stopping) {
+        if self.stream.is_some()
+            || self.planning_rx.is_some()
+            || matches!(self.status.phase, Phase::Starting | Phase::Stopping)
+        {
             ctx.request_repaint_after(Duration::from_millis(60));
         }
 
@@ -5785,6 +6747,135 @@ mod integration_tests {
         assert!(lines[0].contains("prompt=120"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Состояние задачи переживает автосжатие контекста.
+    ///
+    /// Сжатие сворачивает историю сообщений, но структура задачи остаётся
+    /// полной: модель получает её компактную сводку, а не потерянные факты.
+    #[test]
+    fn task_state_survives_context_compression() {
+        let root = std::env::temp_dir().join(format!(
+            "solo_state_compress_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(root.join("data"));
+        let paths = Paths { root: root.clone() };
+
+        // Задача с историей по этапам.
+        let mut state = crate::pipeline::start_task("Переписать модуль памяти", "chat-c");
+        let decomposition = crate::pipeline::parse_decomposition(
+            "ПОДЗАДАЧА: прочитать модуль | отчёт | read_file выполнен | read_file\n\
+             ПОДЗАДАЧА: переписать | новый код | тесты идут | edit_file",
+            &state.task,
+        );
+        crate::pipeline::apply_decomposition(&mut state, decomposition);
+        let availability = crate::pipeline::ToolAvailability::new(vec![
+            "read_file".to_string(),
+            "edit_file".to_string(),
+        ]);
+        crate::pipeline::apply_inventory(&mut state, &availability, "main");
+        assert!(crate::pipeline::apply_feasibility(&mut state, &availability).is_none());
+        let plan = crate::pipeline::parse_plan(
+            "ЭТАП: чтение | read_file | отчёт\nЭТАП: правка | edit_file | новый файл",
+            &state,
+        );
+        crate::pipeline::apply_plan(&mut state, plan, false);
+        crate::pipeline::begin_stage(&mut state, "st1");
+        crate::pipeline::complete_stage(&mut state, "st1", "модуль прочитан", true);
+
+        let mut store = crate::taskstate::TaskStateStore::load(&paths);
+        store.persist(state.clone());
+        let before = state.summary();
+
+        // Сжатие истории — состояние не участвует в сжатии вовсе.
+        let mut messages: Vec<ChatMessage> = (0..12)
+            .map(|i| msg(Role::User, &format!("сообщение {i} {}", "текст ".repeat(80))))
+            .collect();
+        let compression = context::apply_compression(&mut messages, "сводка диалога", 4);
+        assert!(compression.compressed);
+
+        let reloaded = crate::taskstate::TaskStateStore::load(&paths);
+        let after_state = reloaded.for_chat("chat-c").expect("состояние на месте");
+        assert_eq!(after_state.stages.len(), 2);
+        assert_eq!(after_state.done_stages(), 1);
+        assert_eq!(after_state.subtasks.len(), 2);
+        assert_eq!(after_state.summary(), before, "сводка не изменилась");
+        assert!(after_state.context_block().contains("Уже сделано"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Перенос контекста между чатами сессии переносит и состояние задачи.
+    #[test]
+    fn context_transfer_carries_task_state() {
+        let root = std::env::temp_dir().join(format!(
+            "solo_state_transfer_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(root.join("data"));
+        let paths = Paths { root: root.clone() };
+
+        let mut state = crate::pipeline::start_task("Настроить сборку", "chat-src");
+        state.stages = vec![crate::taskstate::Stage {
+            id: "st1".to_string(),
+            title: "Проверить cargo".to_string(),
+            tools: vec!["tree".to_string()],
+            status: crate::taskstate::StageStatus::Done,
+            result: "Cargo.toml на месте".to_string(),
+            ..Default::default()
+        }];
+        let mut store = crate::taskstate::TaskStateStore::load(&paths);
+        store.persist(state);
+
+        let moved = store
+            .transfer_to("chat-src", "chat-dst", "Первый чат")
+            .expect("перенос");
+
+        // Пометка, из какой задачи/чата перенесено.
+        let mark = moved.transferred_from.clone().unwrap_or_default();
+        assert!(mark.contains("Первый чат"), "{mark}");
+        assert!(mark.contains("Настроить сборку"), "{mark}");
+        assert_eq!(moved.done_stages(), 1, "прогресс сохранён");
+        assert_eq!(moved.chat_id, "chat-dst");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Word-wrap уведомлений: ни одной строки из одной буквы.
+    #[test]
+    fn notification_wrap_never_leaves_tiny_fragments() {
+        let text = "Не удалось сохранить настройки: ошибка записи в data/config.toml";
+        let wrapped = crate::wraptext::wrap(text, 26, crate::wraptext::MIN_FRAGMENT);
+        let lines: Vec<&str> = wrapped.lines().collect();
+        assert!(lines.len() > 1, "длинный текст переносится");
+        for line in &lines {
+            assert!(line.chars().count() <= 26, "строка шире лимита: `{line}`");
+            for word in line.split_whitespace() {
+                // Слова из исходника не рвутся, кроме слишком длинных токенов.
+                if word.chars().count() < text.chars().count() {
+                    assert!(
+                        text.contains(word),
+                        "слово разорвано или выдумано: `{word}`"
+                    );
+                }
+            }
+        }
+        for line in lines.iter().skip(1) {
+            let first = line.split_whitespace().next().unwrap_or("");
+            assert!(
+                first.chars().count() >= crate::wraptext::MIN_FRAGMENT,
+                "короткий обрывок в начале строки: `{line}`"
+            );
+        }
     }
 }
 

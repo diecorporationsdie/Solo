@@ -9,16 +9,19 @@ mod config;
 mod commands;
 mod context;
 mod filedialog;
+mod filetools;
 mod gguf;
 mod hardware;
 mod icons;
 mod llama_runner;
 mod models;
 mod onnx;
+mod pipeline;
 mod runtime;
 mod sessions;
 mod storage;
 mod subagents;
+mod taskstate;
 mod tasks;
 mod theme;
 mod tools;
@@ -30,6 +33,7 @@ mod ui_subagents;
 mod ui_tasks;
 mod voice;
 mod workspace;
+mod wraptext;
 
 use clap::Parser;
 

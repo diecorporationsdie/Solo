@@ -372,7 +372,7 @@ fn empty_actions_placeholder(ui: &mut egui::Ui) {
         ui.vertical_centered(|ui| {
             ui.add_space(height * 0.18);
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
-            icons::draw(ui.painter(), Icon::Cubes, rect, FAINT, 1.6);
+            icons::draw(ui.painter(), Icon::Pipeline, rect, FAINT, 1.6);
             ui.add_space(10.0);
             ui.label(
                 RichText::new("Здесь появится история действий")

@@ -161,6 +161,12 @@ pub struct AppConfig {
     /// Разрешить модели вызывать инструменты из ./tools/.
     #[serde(default = "default_true")]
     pub tools_enabled: bool,
+    /// Обязательный пайплайн A–F перед действиями агента.
+    #[serde(default = "default_true")]
+    pub pipeline_enabled: bool,
+    /// Показывать план этапов пользователю до начала исполнения.
+    #[serde(default = "default_true")]
+    pub show_plan_before_run: bool,
     /// Следить за заполнением контекста (индикатор в чате).
     #[serde(default = "default_true")]
     pub context_watch: bool,
@@ -277,6 +283,8 @@ impl Default for AppConfig {
             ram_limit_mib: 0,
             use_mlock: false,
             tools_enabled: true,
+            pipeline_enabled: true,
+            show_plan_before_run: true,
             context_watch: true,
             context_autocompress: false,
             compress_threshold: default_compress_threshold(),

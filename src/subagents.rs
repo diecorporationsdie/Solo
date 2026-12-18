@@ -35,6 +35,12 @@ const PLAN_MAX_TOKENS: u32 = 256;
 /// Лимит токенов на шаг «резюме»: резюме — 2–5 предложений.
 const SUMMARY_MAX_TOKENS: u32 = 256;
 
+/// Сколько раундов вызовов инструментов разрешено субагенту за шаг «работа».
+///
+/// Маленькие модели любят повторять вызовы; два раунда дают им шанс исправить
+/// промах, но не превращают работу в бесконечный цикл.
+const MAX_TOOL_ROUNDS: usize = 2;
+
 fn default_temperature() -> f32 {
     0.7
 }
@@ -339,6 +345,33 @@ pub struct DelegateResult {
     /// Что делалось по шагам.
     #[allow(dead_code)]
     pub steps: Vec<String>,
+    /// Субагент просит эскалацию: его модели/инструментов не хватило.
+    ///
+    /// `Some(причина)` — основной агент решает, что делать с подзадачей:
+    /// сделать самому, передать другому субагенту или вернуть пользователю.
+    pub escalation: Option<String>,
+    /// Краткое состояние задачи субагента (для родителя и UI).
+    pub task_state: Option<crate::taskstate::TaskState>,
+}
+
+impl DelegateResult {
+    /// Был ли запрос эскалации.
+    pub fn needs_escalation(&self) -> bool {
+        self.escalation.is_some()
+    }
+
+    /// Строка для истории действий: шаги + эскалация.
+    pub fn steps_label(&self) -> String {
+        let mut label = if self.steps.is_empty() {
+            "—".to_string()
+        } else {
+            self.steps.join(" → ")
+        };
+        if let Some(reason) = &self.escalation {
+            label.push_str(&format!(" · эскалация: {reason}"));
+        }
+        label
+    }
 }
 
 /// Результат одного шага пайплайна.
@@ -362,12 +395,13 @@ pub async fn delegate(
     task: &str,
     client: &LlamaClient,
 ) -> DelegateResult {
-    delegate_in(paths, store, agent, task, client, None).await
+    delegate_full(paths, store, agent, task, client, None, DelegateBrief::default()).await
 }
 
 /// То же, но с workspace сессии: субагент работает в том же проекте.
 ///
 /// `None` — субагент ограничен только homespace.
+#[allow(dead_code)]
 pub async fn delegate_in(
     paths: &Paths,
     store: &MicroContextStore,
@@ -375,6 +409,54 @@ pub async fn delegate_in(
     task: &str,
     client: &LlamaClient,
     workspace: Option<PathBuf>,
+) -> DelegateResult {
+    delegate_full(
+        paths,
+        store,
+        agent,
+        task,
+        client,
+        workspace,
+        DelegateBrief::default(),
+    )
+    .await
+}
+
+/// Что основной агент передаёт субагенту вместе с задачей.
+#[derive(Debug, Clone, Default)]
+pub struct DelegateBrief {
+    /// Часть состояния задачи: подзадача, критерий готовности, план.
+    pub state: Option<crate::taskstate::TaskState>,
+    /// Инструменты, доступные субагенту (из его workspace).
+    pub availability: crate::pipeline::ToolAvailability,
+    /// Чат/сессия родителя — для журнала файловых операций.
+    #[allow(dead_code)]
+    pub parent_chat: String,
+    pub session_id: String,
+    /// Реестр инструментов с workspace и актором субагента.
+    ///
+    /// Файловые инструменты субагента пишут в тот же workspace, что и у
+    /// основного агента, но в журнале отмечены как `subagent:<имя>`.
+    pub tools: Option<crate::tools::ToolRegistry>,
+}
+
+/// Полный запуск субагента: сжатый пайплайн A–F + микроконтекст + эскалация.
+///
+/// Отличия от основного агента (по требованиям блока 1 и 3):
+/// * пайплайн сжатый — без показа плана пользователю, план живёт в состоянии
+///   субагента;
+/// * после каждого шага сохраняется и резюме микроконтекста, и состояние задачи;
+/// * если инструментов не хватает (этап C) субагент не работает, а возвращает
+///   наверх явный сигнал эскалации.
+#[allow(clippy::too_many_arguments)]
+pub async fn delegate_full(
+    paths: &Paths,
+    store: &MicroContextStore,
+    agent: &SubAgent,
+    task: &str,
+    client: &LlamaClient,
+    workspace: Option<PathBuf>,
+    brief: DelegateBrief,
 ) -> DelegateResult {
     let task = task.trim();
     if task.is_empty() {
@@ -384,6 +466,8 @@ pub async fn delegate_in(
             content: "Не задана задача для субагента".to_string(),
             summary: "Задача не задана".to_string(),
             steps: Vec::new(),
+            escalation: None,
+            task_state: None,
         };
     }
 
@@ -401,7 +485,71 @@ pub async fn delegate_in(
     let mut labels: Vec<String> = Vec::new();
     // Workspace сессии передаётся субагенту: он видит те же два корня.
     let roots = crate::workspace::Roots::new(paths.root.clone(), workspace);
-    let system = format!("{}\n\n{}", system_prompt(agent), roots.prompt_section());
+    let mut system = format!("{}\n\n{}", system_prompt(agent), roots.prompt_section());
+
+    // Состояние задачи субагента: своя часть задачи родителя или новая задача.
+    let mut state = brief.state.clone().unwrap_or_else(|| {
+        let mut fresh = crate::taskstate::TaskState::new(task, "");
+        fresh.owner = agent.id.clone();
+        fresh.simplified = true;
+        fresh
+    });
+    state.owner = agent.id.clone();
+    state.simplified = true;
+    state.session_id = brief.session_id.clone();
+    system.push_str("\n\n");
+    system.push_str(&crate::pipeline::subagent_brief(&state));
+
+    // A. Декомпозиция (сжатая форма пайплайна).
+    if state.subtasks.is_empty() {
+        let prompt = crate::pipeline::decompose_prompt(&state, true);
+        match run_step(client, agent, &system, &prompt, plan_max_tokens(agent)).await {
+            Ok(step) => {
+                record_usage(paths, agent, &step);
+                labels.push("A. декомпозиция".to_string());
+                let decomposition =
+                    crate::pipeline::parse_decomposition(&step.text, &state.task);
+                crate::pipeline::apply_decomposition(&mut state, decomposition);
+                steps_done += 1;
+                persist_subagent_state(paths, &mut state);
+                sync_context(&mut contexts, &agent.id, "декомпозиция", steps_done);
+            }
+            Err(err) => {
+                let summary = format!("Этап A не выполнен: {err}");
+                sync_context(&mut contexts, &agent.id, &summary, steps_done);
+                return DelegateResult {
+                    agent: agent.name.clone(),
+                    ok: false,
+                    content: format!("Ошибка на этапе A (декомпозиция): {err}"),
+                    summary,
+                    steps: labels,
+                    escalation: None,
+                    task_state: Some(state),
+                };
+            }
+        }
+    }
+
+    // B. Инвентаризация инструментов.
+    crate::pipeline::apply_inventory(&mut state, &brief.availability, &agent.name);
+    labels.push("B. инструменты".to_string());
+    persist_subagent_state(paths, &mut state);
+
+    // C. Анализ выполнимости: не хватает — честная эскалация вместо обхода.
+    if let Some(message) = crate::pipeline::apply_feasibility(&mut state, &brief.availability) {
+        let summary = format!("Этап C: остановка — {}", snippet(&message, 500));
+        sync_context(&mut contexts, &agent.id, &summary, steps_done);
+        persist_subagent_state(paths, &mut state);
+        return DelegateResult {
+            agent: agent.name.clone(),
+            ok: false,
+            content: message.clone(),
+            summary,
+            steps: labels,
+            escalation: Some(crate::taskstate::one_line(&message, 300)),
+            task_state: Some(state),
+        };
+    }
 
     // Шаг 1 — план: краткое резюме предыдущей работы + новая задача.
     let plan_request = plan_prompt(&previous, task);
@@ -420,6 +568,10 @@ pub async fn delegate_in(
             steps_done += 1;
             let summary = format!("План: {}", snippet(&step.text, 400));
             save_context(&mut contexts, &agent.id, summary, steps_done);
+            // D. План этапов субагента — хранится в состоянии, не показывается.
+            let plan = crate::pipeline::parse_plan(&step.text, &state);
+            crate::pipeline::apply_plan(&mut state, plan, false);
+            persist_subagent_state(paths, &mut state);
             step.text
         }
         Err(err) => {
@@ -431,30 +583,67 @@ pub async fn delegate_in(
                 content: format!("Ошибка на шаге «план»: {err}"),
                 summary,
                 steps: labels,
+                escalation: None,
+                task_state: Some(state),
             };
         }
     };
 
     // Шаг 2 — работа по плану. План и задача, но без прошлой истории.
     let work_request = work_prompt(&plan, task);
-    let content = match run_step(client, agent, &system, &work_request, agent.max_tokens).await {
+    // Инструменты субагенту передаются, если он получил реестр: файловые
+    // операции идут в workspace сессии с отметкой `subagent:<имя>` в журнале.
+    let content = match work_with_tools(
+        client,
+        agent,
+        &system,
+        &work_request,
+        brief.tools.as_ref(),
+    )
+    .await
+    {
         Ok(step) => {
             record_usage(paths, agent, &step);
             labels.push("работа".to_string());
             steps_done += 1;
             let summary = format!("Сделано: {}", snippet(&step.text, 600));
             save_context(&mut contexts, &agent.id, summary, steps_done);
+            // E. Результат этапа фиксируется сразу после шага.
+            if let Some(stage_id) = state
+                .next_pending()
+                .map(|stage| stage.id.clone())
+                .or_else(|| state.stages.first().map(|stage| stage.id.clone()))
+            {
+                crate::pipeline::begin_stage(&mut state, &stage_id);
+                crate::pipeline::complete_stage(
+                    &mut state,
+                    &stage_id,
+                    snippet(&step.text, 300),
+                    true,
+                );
+            }
+            persist_subagent_state(paths, &mut state);
             step.text
         }
         Err(err) => {
             let summary = format!("Шаг «работа» не выполнен: {err}");
             save_context(&mut contexts, &agent.id, summary.clone(), steps_done);
+            if let Some(stage_id) = state
+                .current_stage
+                .clone()
+                .or_else(|| state.stages.first().map(|stage| stage.id.clone()))
+            {
+                crate::pipeline::deviate(&mut state, &stage_id, format!("{err}"), None);
+            }
+            persist_subagent_state(paths, &mut state);
             return DelegateResult {
                 agent: agent.name.clone(),
                 ok: false,
                 content: format!("Ошибка на шаге «работа»: {err}"),
                 summary,
                 steps: labels,
+                escalation: None,
+                task_state: Some(state),
             };
         }
     };
@@ -476,6 +665,9 @@ pub async fn delegate_in(
             steps_done += 1;
             let summary = snippet(&step.text, 800);
             save_context(&mut contexts, &agent.id, summary.clone(), steps_done);
+            // F. Итог субагента: сверка этапов и короткая сводка в состоянии.
+            crate::pipeline::finish(&mut state);
+            persist_subagent_state(paths, &mut state);
             summary
         }
         Err(_) => {
@@ -483,17 +675,45 @@ pub async fn delegate_in(
             // поэтому берём короткий фрагмент самого результата.
             let summary = snippet(&content, 600);
             save_context(&mut contexts, &agent.id, summary.clone(), steps_done);
+            crate::pipeline::finish(&mut state);
+            persist_subagent_state(paths, &mut state);
             summary
         }
     };
 
+    // Субагент может честно сказать, что не справился: это сигнал наверх.
+    let escalation = crate::pipeline::parse_escalation(&content)
+        .or_else(|| crate::pipeline::parse_escalation(&summary));
+    if let Some(reason) = &escalation {
+        state.add_blocker(format!("эскалация: {reason}"));
+        persist_subagent_state(paths, &mut state);
+        labels.push("эскалация".to_string());
+    }
+
     DelegateResult {
         agent: agent.name.clone(),
-        ok: true,
+        // Эскалация — не успех: родитель обязан решить, что делать дальше.
+        ok: escalation.is_none(),
         content,
         summary,
         steps: labels,
+        escalation,
+        task_state: Some(state),
     }
+}
+
+/// Сохраняет состояние задачи субагента в `data/task_states.json`.
+///
+/// Ошибка записи не прерывает работу: состояние — вспомогательное.
+fn persist_subagent_state(paths: &Paths, state: &mut crate::taskstate::TaskState) {
+    state.touch();
+    let mut store = crate::taskstate::TaskStateStore::load(paths);
+    store.persist(state.clone());
+}
+
+/// Короткая запись шага субагента в микроконтекст.
+fn sync_context(store: &mut MicroContextStore, agent_id: &str, note: &str, steps: u32) {
+    save_context(store, agent_id, note.to_string(), steps);
 }
 
 /// Системный промпт субагента; пустое описание заменяется дефолтной ролью.
@@ -582,6 +802,91 @@ async fn run_step(
         prompt_tokens: estimate_tokens(&format!("{system}\n{user}")),
         completion_tokens: outcome.completion_tokens,
         text,
+    })
+}
+
+/// Шаг «работа» с инструментами: субагент может вызывать свои тулзы.
+///
+/// Цикл ограничен [`MAX_TOOL_ROUNDS`]: локальная модель легко зацикливается
+/// на повторных вызовах, а нам нужен результат, а не бесконечный цикл.
+/// Файловые операции идут через реестр из [`DelegateBrief`] — в том же
+/// workspace, что у основного агента, с отметкой в журнале `subagent:<имя>`.
+async fn work_with_tools(
+    client: &LlamaClient,
+    agent: &SubAgent,
+    system: &str,
+    user: &str,
+    tools: Option<&crate::tools::ToolRegistry>,
+) -> Result<StepOutcome> {
+    let Some(registry) = tools else {
+        return run_step(client, agent, system, user, agent.max_tokens).await;
+    };
+    if registry.enabled_specs().is_empty() {
+        return run_step(client, agent, system, user, agent.max_tokens).await;
+    }
+
+    let mut messages: Vec<RequestMessage> = Vec::new();
+    if !system.trim().is_empty() {
+        messages.push(RequestMessage::system(system.trim()));
+    }
+    messages.push(RequestMessage::user(user.to_string()));
+
+    let mut prompt_tokens = estimate_tokens(&format!("{system}\n{user}"));
+    let mut completion_tokens = 0u32;
+    let mut last_text = String::new();
+
+    for round in 0..=MAX_TOOL_ROUNDS {
+        let request = ChatRequest {
+            messages: messages.clone(),
+            temperature: agent.temperature,
+            max_tokens: agent.max_tokens,
+            stream: false,
+            tools: Some(registry.to_openai_tools()),
+            tool_choice: None,
+            ..Default::default()
+        };
+        let outcome = client
+            .complete(&request)
+            .await
+            .map_err(|err| anyhow!("{err}"))?;
+        completion_tokens += outcome.completion_tokens;
+        let calls = outcome.tool_calls.clone();
+        let text = outcome.text.trim().to_string();
+        if !text.is_empty() {
+            last_text = text.clone();
+        }
+        if calls.is_empty() || round == MAX_TOOL_ROUNDS {
+            break;
+        }
+        // Результаты инструментов возвращаем модели как наблюдение.
+        let mut observation = String::new();
+        for call in &calls {
+            let output = registry.execute(call).await;
+            observation.push_str(&format!(
+                "[инструмент {} {}] {}\n{}\n\n",
+                call.name,
+                serde_json::to_string(&call.arguments).unwrap_or_default(),
+                if output.ok { "ok" } else { "ошибка" },
+                output.content
+            ));
+        }
+        if !text.is_empty() {
+            messages.push(RequestMessage::assistant(text));
+        }
+        messages.push(RequestMessage::user(format!(
+            "Результаты инструментов:\n\n{observation}\nПродолжи работу. Заверши ответом \
+             результата, без лишних вызовов."
+        )));
+        prompt_tokens += estimate_tokens(&observation);
+    }
+
+    if last_text.is_empty() {
+        return Err(anyhow!("модель вернула пустой ответ"));
+    }
+    Ok(StepOutcome {
+        text: last_text,
+        prompt_tokens,
+        completion_tokens,
     })
 }
 
@@ -1145,6 +1450,100 @@ mod tests {
         assert!((context_percent(4096) - 100.0).abs() < f32::EPSILON);
         assert!((context_percent(0)).abs() < f32::EPSILON);
         assert!((context_percent(u32::MAX) - 100.0).abs() < f32::EPSILON);
+    }
+
+    /// Недостаток инструментов: субагент не идёт «в обход», а эскалирует.
+    ///
+    /// Модель здесь не вызывается вовсе: этап C отсекает работу раньше, поэтому
+    /// тест честно проверяет правило, а не заглушку.
+    #[tokio::test]
+    async fn subagent_escalates_when_tools_are_missing() {
+        let dir = temp_dir("escalate");
+        let paths = paths_in(&dir);
+        let agent = SubAgentStore::new_agent("Малыш");
+        // Клиент не используется: до сети дело не доходит.
+        let client = LlamaClient::new("http://127.0.0.1:1", "test-model");
+        let contexts = MicroContextStore::load(&paths);
+
+        // Родитель передал подзадачу, для которой нужен недоступный инструмент.
+        let mut part = crate::taskstate::TaskState::new("снять скриншот экрана", "");
+        part.owner = agent.id.clone();
+        part.subtasks = vec![crate::taskstate::Subtask {
+            id: "s1".to_string(),
+            goal: "снять скриншот".to_string(),
+            expected: "png".to_string(),
+            done_criteria: "файл существует".to_string(),
+            tools: vec!["screenshot".to_string()],
+            status: crate::taskstate::SubtaskStatus::Pending,
+        }];
+        let brief = DelegateBrief {
+            state: Some(part),
+            availability: crate::pipeline::ToolAvailability::new(vec![
+                "tree".to_string(),
+                "read_file".to_string(),
+            ]),
+            parent_chat: "chat-1".to_string(),
+            session_id: "sess-1".to_string(),
+            tools: None,
+        };
+
+        let result = delegate_full(
+            &paths,
+            &contexts,
+            &agent,
+            "снять скриншот экрана",
+            &client,
+            None,
+            brief,
+        )
+        .await;
+
+        assert!(!result.ok, "эскалация — не успех");
+        assert!(result.needs_escalation());
+        let reason = result.escalation.clone().unwrap_or_default();
+        assert!(reason.contains("screenshot"), "{reason}");
+        assert!(result.content.contains("не хватает инструментов"));
+        assert!(result.steps.contains(&"B. инструменты".to_string()));
+        assert!(
+            !result.steps.contains(&"работа".to_string()),
+            "до работы дело доходить не должно: {:?}",
+            result.steps
+        );
+
+        // Состояние субагента сохранено и помечено блокером.
+        let state = result.task_state.expect("состояние возвращено");
+        assert_eq!(state.status, crate::taskstate::TaskStatus::Blocked);
+        assert!(!state.blockers.is_empty());
+        let stored = crate::taskstate::TaskStateStore::load(&paths);
+        assert!(
+            stored.for_owner(&agent.id).is_some(),
+            "состояние субагента лежит в хранилище"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Пустая задача не запускает ни модель, ни пайплайн.
+    #[tokio::test]
+    async fn empty_task_is_reported_without_model_call() {
+        let dir = temp_dir("empty-task");
+        let paths = paths_in(&dir);
+        let agent = SubAgentStore::new_agent("Тест");
+        let client = LlamaClient::new("http://127.0.0.1:1", "m");
+        let result = delegate_full(
+            &paths,
+            &MicroContextStore::load(&paths),
+            &agent,
+            "   ",
+            &client,
+            None,
+            DelegateBrief::default(),
+        )
+        .await;
+        assert!(!result.ok);
+        assert!(result.escalation.is_none());
+        assert!(result.task_state.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

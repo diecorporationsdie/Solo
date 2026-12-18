@@ -98,6 +98,24 @@ pub enum Command {
         #[command(subcommand)]
         action: CommandCmd,
     },
+    /// Пайплайн A–F: показать задачи, план этапов и нехватку инструментов.
+    Plan {
+        /// Показать состояние задачи чата (id из `solo plan --list`).
+        #[arg(long, value_name = "CHAT_ID")]
+        chat: Option<String>,
+        /// Разобрать задачу и показать план A–D без вызова модели.
+        #[arg(long, value_name = "TASK")]
+        task: Option<String>,
+        /// Какие инструменты требует задача (через запятую) — проверка этапа C.
+        #[arg(long, value_name = "TOOLS")]
+        needs: Option<String>,
+        /// Список состояний задач.
+        #[arg(long)]
+        list: bool,
+        /// Workspace для анализа инструментов.
+        #[arg(long, value_name = "PATH")]
+        workspace: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -284,6 +302,13 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         Some(Command::Cmd { action }) => command_mode(&paths, &config, action).await,
         Some(Command::Task { action }) => task_command(&paths, &config, action).await,
         Some(Command::Daemon) => daemon(&paths, config).await,
+        Some(Command::Plan {
+            chat,
+            task,
+            needs,
+            list,
+            workspace,
+        }) => plan_command(&paths, &config, chat, task, needs, list, workspace),
     }
 }
 
@@ -451,6 +476,198 @@ fn collect_prompt(raw: String) -> String {
         (true, false) => stdin_text,
         (false, false) => format!("{raw}\n\n---\n{stdin_text}"),
         (true, true) => String::new(),
+    }
+}
+
+/// `solo plan`: состояние задач, план этапов и анализ выполнимости из консоли.
+///
+/// Модель не вызывается: команда показывает, что агент уже спланировал, либо
+/// строит план по локальным правилам (`--task`) — это и есть проверка A–D.
+fn plan_command(
+    paths: &Paths,
+    config: &AppConfig,
+    chat: Option<String>,
+    task: Option<String>,
+    needs: Option<String>,
+    list: bool,
+    workspace: Option<String>,
+) -> Result<i32> {
+    let mut store = crate::taskstate::TaskStateStore::load(paths);
+
+    // Workspace: аргумент перекрывает настройки, иначе — глобальные корни.
+    let workspace = workspace.unwrap_or_default();
+    let roots = if workspace.trim().is_empty() {
+        crate::workspace::Roots::homespace_only(paths.root.clone())
+    } else {
+        crate::workspace::Roots::from_config(paths.root.clone(), &workspace)
+    };
+
+    // Декомпозиция и план без модели: этапы A, B, C, D по локальным правилам.
+    if let Some(task) = task {
+        let mut state = crate::pipeline::start_task(&task, "cli");
+        let decomposition = crate::pipeline::parse_decomposition("", &state.task);
+        let mut decomposition = decomposition;
+        // Явный список нужных инструментов: так этап C проверяется на реальной
+        // нехватке, не дожидаясь, пока модель угадает имена.
+        let required: Vec<String> = needs
+            .unwrap_or_default()
+            .split([',', ';'])
+            .map(|tool| tool.trim().to_string())
+            .filter(|tool| !tool.is_empty())
+            .collect();
+        if !required.is_empty() {
+            if let Some(first) = decomposition.subtasks.first_mut() {
+                first.tools = required;
+            }
+        }
+        crate::pipeline::apply_decomposition(&mut state, decomposition);
+        let availability = tools_availability(paths, &roots);
+        crate::pipeline::apply_inventory(&mut state, &availability, "main");
+        let blocked = crate::pipeline::apply_feasibility(&mut state, &availability);
+        if let Some(message) = &blocked {
+            println!("{message}");
+            store.persist(state);
+            // Код возврата 3 — остановка на этапе C: легко проверить в скриптах.
+            return Ok(3);
+        }
+        let plan = crate::pipeline::parse_plan("", &state);
+        crate::pipeline::apply_plan(&mut state, plan, config.show_plan_before_run);
+        print_task_state(&state);
+        store.persist(state);
+        return Ok(0);
+    }
+
+    // Показать состояние конкретного чата.
+    if let Some(chat) = chat {
+        match store.for_chat(&chat) {
+            Some(state) => print_task_state(state),
+            None => {
+                println!("Для чата {chat} состояния задачи нет.");
+                return Ok(1);
+            }
+        }
+        return Ok(0);
+    }
+
+    // Список: по умолчанию, если ничего не указано.
+    let _ = list;
+    if store.entries.is_empty() {
+        println!("Состояний задач нет.");
+        println!("Постройте план без модели: solo plan --task \"Собрать проект и прогнать тесты\"");
+        return Ok(0);
+    }
+    println!("{:<26} {:<10} {:<6} ЗАДАЧА", "ЧАТ/ВЛАДЕЛЕЦ", "СТАТУС", "ЭТАПЫ");
+    for state in &store.entries {
+        let owner = if state.chat_id.trim().is_empty() {
+            format!("owner:{}", state.owner)
+        } else {
+            state.chat_id.clone()
+        };
+        let (done, total) = state.progress();
+        println!(
+            "{:<26} {:<10} {:<6} {}",
+            truncate(&owner, 25),
+            state.status.label(),
+            format!("{done}/{total}"),
+            truncate(&crate::taskstate::one_line(&state.task, 60), 59)
+        );
+    }
+    Ok(0)
+}
+
+/// Инструменты, которые реально доступны агенту в этих корнях.
+fn tools_availability(
+    paths: &Paths,
+    roots: &crate::workspace::Roots,
+) -> crate::pipeline::ToolAvailability {
+    let mut registry = crate::tools::ToolRegistry::load(paths);
+    registry.set_workspace(roots.workspace.clone());
+    crate::pipeline::ToolAvailability::new(
+        registry
+            .enabled_specs()
+            .iter()
+            .map(|spec| spec.name.clone())
+            .collect(),
+    )
+}
+
+/// Печать состояния задачи: подзадачи, инструменты, анализ, план.
+fn print_task_state(state: &crate::taskstate::TaskState) {
+    println!("Задача: {}", state.task.trim());
+    println!(
+        "Статус: {} · этапов {}/{} · подзадач {}",
+        state.status.label(),
+        state.progress().0,
+        state.progress().1,
+        state.subtasks.len()
+    );
+    if !state.subtasks.is_empty() {
+        println!("\nA. Декомпозиция:");
+        for subtask in &state.subtasks {
+            let tools = if subtask.tools.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", subtask.tools.join(", "))
+            };
+            println!(
+                "  {} {}{} — готово, когда: {}",
+                subtask.status.glyph(),
+                subtask.goal,
+                tools,
+                if subtask.done_criteria.trim().is_empty() {
+                    "—"
+                } else {
+                    &subtask.done_criteria
+                }
+            );
+        }
+    }
+    if let Some(inventory) = &state.inventory {
+        println!("\nB. Инструменты ({}):", inventory.tools.len());
+        println!("  {}", inventory.tools.join(", "));
+        for sub in &inventory.subagents {
+            println!("  через субагента {}: {}", sub.agent, sub.tools.join(", "));
+        }
+    }
+    println!(
+        "\nC. Выполнимость: {}",
+        if state.feasibility.checked_at == 0 {
+            "не проверялась".to_string()
+        } else if state.feasibility.ok {
+            "все инструменты на месте".to_string()
+        } else {
+            format!("не хватает: {}", state
+                .feasibility
+                .missing
+                .iter()
+                .map(|entry| format!("{} (для «{}»)", entry.tool, entry.subtask))
+                .collect::<Vec<_>>()
+                .join(", "))
+        }
+    );
+    if state.stages.is_empty() {
+        println!("\nD. План: не построен (работа на этапе C остановлена)");
+    } else {
+        println!("\nD. План этапов:");
+        for (idx, stage) in state.stages.iter().enumerate() {
+            println!(
+                "  {}. [{}] {} · {}",
+                idx + 1,
+                stage.status.label(),
+                stage.title,
+                if stage.tools.is_empty() {
+                    "без инструментов".to_string()
+                } else {
+                    stage.tools.join(", ")
+                }
+            );
+        }
+    }
+    if !state.blockers.is_empty() {
+        println!("\nБлокеры:");
+        for blocker in &state.blockers {
+            println!("  - {}", blocker.reason);
+        }
     }
 }
 
@@ -915,5 +1132,103 @@ mod tests {
         assert!(cut.ends_with('…'));
         // Главное — не паникуем на границе символа.
         assert!(cut.chars().count() <= 6);
+    }
+
+    /// `solo plan --task` проходит A–D без модели и сохраняет состояние.
+    #[test]
+    fn plan_command_builds_plan_without_model() {
+        let root = std::env::temp_dir().join(format!(
+            "solo_plan_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(root.join("data"));
+        let paths = Paths { root: root.clone() };
+        let config = AppConfig::default();
+
+        let code = plan_command(
+            &paths,
+            &config,
+            None,
+            Some("Собрать проект и прогнать тесты".to_string()),
+            None,
+            false,
+            None,
+        )
+        .expect("план строится");
+        assert_eq!(code, 0);
+
+        // Состояние сохранилось и читается обратно.
+        let store = crate::taskstate::TaskStateStore::load(&paths);
+        let state = store.for_chat("cli").expect("состояние cli");
+        assert!(!state.subtasks.is_empty(), "этап A отработал");
+        assert!(!state.stages.is_empty(), "этап D отработал");
+        assert!(state.feasibility.ok);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Остановка на этапе C: состояния без плана и явный блокер.
+    #[test]
+    fn stage_c_stops_work_when_tool_is_missing() {
+        let mut state = crate::pipeline::start_task("снять скриншот", "cli");
+        state.subtasks = vec![crate::taskstate::Subtask {
+            id: "s1".to_string(),
+            goal: "снять скриншот".to_string(),
+            expected: "png".to_string(),
+            done_criteria: "файл есть".to_string(),
+            tools: vec!["screenshot".to_string()],
+            status: crate::taskstate::SubtaskStatus::Pending,
+        }];
+        let availability = crate::pipeline::ToolAvailability::new(vec!["tree".to_string()]);
+        crate::pipeline::apply_inventory(&mut state, &availability, "main");
+        let blocked = crate::pipeline::apply_feasibility(&mut state, &availability);
+        assert!(blocked.is_some());
+        assert_eq!(state.status, crate::taskstate::TaskStatus::Blocked);
+        assert!(state.stages.is_empty());
+        assert!(!state.blockers.is_empty());
+    }
+
+    /// `solo plan --task ... --needs screenshot` — остановка с кодом 3.
+    #[test]
+    fn plan_command_reports_missing_tools_with_code_three() {
+        let root = std::env::temp_dir().join(format!(
+            "solo_plan_needs_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(root.join("data"));
+        let paths = Paths { root: root.clone() };
+        let config = AppConfig::default();
+
+        let code = plan_command(
+            &paths,
+            &config,
+            None,
+            Some("Снять скриншот экрана".to_string()),
+            Some("screenshot".to_string()),
+            false,
+            None,
+        )
+        .expect("команда выполнилась");
+        assert_eq!(code, 3, "остановка на этапе C даёт код 3");
+
+        let store = crate::taskstate::TaskStateStore::load(&paths);
+        let state = store.for_chat("cli").expect("состояние сохранено");
+        assert_eq!(state.status, crate::taskstate::TaskStatus::Blocked);
+        assert!(state.stages.is_empty(), "план не строится при нехватке");
+        assert!(state
+            .feasibility
+            .missing
+            .iter()
+            .any(|entry| entry.tool == "screenshot"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

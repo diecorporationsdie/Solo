@@ -253,6 +253,8 @@ pub fn tag_color(kind: &str) -> Color32 {
         "context" => YELLOW,
         "error" => RED,
         "voice" => BLUE,
+        "pipeline" => GREEN,
+        "escalation" => MAGENTA,
         _ => MUTED,
     }
 }
